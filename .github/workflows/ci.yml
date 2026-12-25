@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch replaces the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Types and unit tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+
+  editor:
+    name: VS Code ${{ matrix.vscode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version package.json allows, and the current one.
+        vscode: ["1.110.0", latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Download VS Code
+        env:
+          VERSION: ${{ matrix.vscode }}
+        run: |
+          mkdir "$RUNNER_TEMP/vscode"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/vscode.tar.gz" "https://update.code.visualstudio.com/$VERSION/linux-x64/stable"
+          tar -xzf "$RUNNER_TEMP/vscode.tar.gz" -C "$RUNNER_TEMP/vscode" --strip-components=1
+      - name: Test in VS Code
+        env:
+          # Ubuntu does not let a downloaded program use Chromium's sandbox.
+          CHIKAIMA_EDITOR_ARGS: --no-sandbox --disable-gpu
+          CHIKAIMA_TIMEOUT_MS: 180000
+          CHIKAIMA_KEEP_LOGS: ${{ runner.temp }}/logs
+        run: VSCODE_PATH="$RUNNER_TEMP/vscode/code" xvfb-run -a npm run test:editor
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: vscode-logs-${{ matrix.vscode }}
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: ignore
+
+  package:
+    name: Package
+    needs: [test, editor]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chikaima-vsix
+          path: "*.vsix"
+          if-no-files-found: error
