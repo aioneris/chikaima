@@ -69,6 +69,18 @@ A colleague opens the file with **Open Shared Runs**, reviews the run and export
 adds their reviews to your run and changes nothing else in it. Files are not signed, so a name in one is a claim and
 not proof. Comparisons are not part of an export, though the runs in them can be.
 
+### Limiting how much is kept
+
+History is kept forever unless you set a limit:
+
+- `chikaima.limits.maxAgeDays`: delete runs that have not been active for this many days.
+- `chikaima.limits.maxSizeMb`: delete the oldest runs when this project's history grows past this size.
+
+Limits delete whole runs, with their reviews, comments and any comparison they were part of. Export what you need to
+keep. Chikaima asks before the first deletion under new limits, and then applies them once a day without asking. Runs
+active in the last day are always kept. If a deleted session continues later, only the new part is recorded, and the
+gap is shown.
+
 ### Export formats
 
 - `.chikaima.json`: one JSON object with `format`, `version`, `detail`, `sharedBy`, `exportedAt`, `project` and `runs`.
@@ -106,12 +118,28 @@ Anything unknown is shown as unknown.
 - Search and file history cover the current project only. File history does not follow renames.
 - Very long output is shortened when it is saved, and only the saved part can be searched.
 - The agent's hidden reasoning is not stored.
+- A long prompt shows its newest 300 entries first. **Show earlier activity** adds more.
+- A history started before version 0.5 keeps its file size after deletions. The space is wiped and used again.
 
 ## Privacy
 
 History is stored in VS Code's storage folder for the workspace. Chikaima has no telemetry and makes no network
 requests itself. Runs leave this computer only in files you export. In a comparison, the agents you choose contact their own services as usual. Common kinds of keys and passwords are removed before saving. That relies on patterns, so it can miss
 unusual ones.
+
+## For other extensions
+
+Other extensions can read the history through a versioned API:
+
+```ts
+const extension = vscode.extensions.getExtension<ChikaimaExports>("chikaima.chikaima");
+const api = (await extension?.activate())?.getAPI(1);
+const runs = await api?.runs();
+```
+
+It covers runs, search, file history and the prompts behind a commit, and says when runs change. It cannot change
+anything. The types are in `api/chikaima.d.ts`; copy that file into your project. Within version 1, nothing is removed or
+renamed. VS Code does not say which extension is asking, so any extension you install can read the history this way.
 
 ## Develop
 
