@@ -18,6 +18,8 @@ and **Codex**, and can give both the same task and compare the results.
 | Show Agent History of File | Lists every recorded change to a file, with its prompt, agent and commit. Also in the Explorer's right-click menu |
 | Find Run for Commit | Opens the prompt behind a commit. Accepts a SHA, tag or branch |
 | Compare Agents | Gives two to four agents the same task and shows the results side by side |
+| Export Runs | Saves runs to a file, for someone else with Chikaima or for an observability tool |
+| Open Shared Runs | Adds runs from someone else's file. Also in the Explorer's right-click menu for `.chikaima.json` files |
 | Import Past Session | Adds a session from before you started recording |
 | Run Checks | Runs the commands in `chikaima.checks` and attaches the results to a run |
 | Install Commit Hook | Adds a `Prompt-Id` line to commits made while an agent works, so they link exactly |
@@ -44,6 +46,38 @@ cost, changed files and check results side by side, and can add your own rating.
   dependencies first. The setup command and the checks run outside the sandbox.
 - Results are kept as git refs under `refs/chikaima/`, not on a branch. **Create branch** turns one into a branch.
 - Worktrees are created in `~/.chikaima/worktrees` and removed at the end.
+
+### Reviewing
+
+Open a prompt, a changed file or a commit in a run to approve it, reject it or comment. Reviews are events in the
+history: a later decision replaces an earlier one, and both stay visible. If the agent changes files after a prompt
+was approved, the approval is shown as out of date. A review records a decision. It does not undo changes or block a
+commit.
+
+### Sharing
+
+**Export Runs** saves one or more runs to a file. Nothing is sent anywhere; you choose who gets it. There are two levels:
+
+- **Everything**: prompts, replies, code changes, commands and output.
+- **Activity only**: tokens, times, names, branch, file names, commits, check results and approvals. No prompts, replies, code,
+  commands, output or comments.
+
+Paths are made relative to the project, your home folder is replaced with `~`, and known kinds of secrets are removed
+again. Your name is included; set `chikaima.name` to change it.
+
+A colleague opens the file with **Open Shared Runs**, reviews the run and exports it back to you. Opening that file
+adds their reviews to your run and changes nothing else in it. Files are not signed, so a name in one is a claim and
+not proof. Comparisons are not part of an export, though the runs in them can be.
+
+### Export formats
+
+- `.chikaima.json`: one JSON object with `format`, `version`, `detail`, `sharedBy`, `exportedAt`, `project` and `runs`.
+  Each run has `run`, `prompts`, `events`, `usage` and `commits`. Every event names its `source`. See
+  `src/core/share.ts` for the types.
+- `.otel.jsonl`: OpenTelemetry traces in the OTLP JSON file format, which the Collector's `otlp_json_file` receiver reads.
+  Names follow the GenAI conventions v0.1.0, which are still in development and may change. Each prompt is one trace, and
+  `gen_ai.conversation.id` joins the prompts of a session. Cost, file changes, tests, commits and approvals have no
+  standard name, so they are under `chikaima.`. Model calls have no length, because agents only log when a reply arrived.
 
 ### Searching
 
@@ -76,7 +110,7 @@ Anything unknown is shown as unknown.
 ## Privacy
 
 History is stored in VS Code's storage folder for the workspace. Chikaima has no telemetry and makes no network
-requests itself. In a comparison, the agents you choose contact their own services as usual. Common kinds of keys and passwords are removed before saving. That relies on patterns, so it can miss
+requests itself. Runs leave this computer only in files you export. In a comparison, the agents you choose contact their own services as usual. Common kinds of keys and passwords are removed before saving. That relies on patterns, so it can miss
 unusual ones.
 
 ## Develop
