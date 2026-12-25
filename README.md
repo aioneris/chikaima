@@ -3,12 +3,13 @@
 A VS Code extension that keeps a history of what AI coding agents do in your project: each prompt, the tokens it
 used, the files it changed, the commands and tests it ran, and the commits that came from it.
 
-Chikaima does not write code. It records the agents you already use. This version supports **Claude Code**.
+Chikaima does not write code. It records the agents you already use. This version supports **Claude Code**
+and **Codex**, and can give both the same task and compare the results.
 
 ## Use it
 
 1. Open a project and choose **Start Recording** when asked, or click **Chikaima off** in the status bar.
-2. Use Claude Code as usual, in the terminal or in VS Code.
+2. Use Claude Code or Codex as usual, in the terminal or in VS Code.
 3. Open the Chikaima view and pick a run.
 
 | Command | What it does |
@@ -16,6 +17,7 @@ Chikaima does not write code. It records the agents you already use. This versio
 | Search History | Finds words in prompts, replies, commands, output, diffs and commit messages. Filters by file, commit, person or agent, model and date |
 | Show Agent History of File | Lists every recorded change to a file, with its prompt, agent and commit. Also in the Explorer's right-click menu |
 | Find Run for Commit | Opens the prompt behind a commit. Accepts a SHA, tag or branch |
+| Compare Agents | Gives two to four agents the same task and shows the results side by side |
 | Import Past Session | Adds a session from before you started recording |
 | Run Checks | Runs the commands in `chikaima.checks` and attaches the results to a run |
 | Install Commit Hook | Adds a `Prompt-Id` line to commits made while an agent works, so they link exactly |
@@ -29,6 +31,20 @@ Chikaima does not write code. It records the agents you already use. This versio
 ]
 ```
 
+### Comparing agents
+
+Each agent works in its own git worktree, starting from your latest commit, so your files are not touched. When all
+of them have finished, Chikaima runs your `chikaima.checks` on each result, one at a time. You then see time, tokens,
+cost, changed files and check results side by side, and can add your own rating.
+
+- Agents run without asking for approval. They can edit files in their worktree and run commands inside their own
+  sandbox, which normally has no network access. Anything beyond that is refused.
+- They use your normal accounts, so comparisons count towards your limits or bill.
+- Worktrees do not include ignored files. Set `chikaima.worktreeSetup`, for example to `npm ci`, to install
+  dependencies first. The setup command and the checks run outside the sandbox.
+- Results are kept as git refs under `refs/chikaima/`, not on a branch. **Create branch** turns one into a branch.
+- Worktrees are created in `~/.chikaima/worktrees` and removed at the end.
+
 ### Searching
 
 Every word must appear, in any order. A word also matches longer ones that start with it, so `greet` finds
@@ -40,15 +56,16 @@ search to the prompts behind that file or commit. Without words, they list the c
 - **reported**: the agent, git or a check you configured said so.
 - **estimated**: calculated from partial information, such as line counts for a subagent's edits.
 - **inferred**: worked out from evidence, such as a commit matched by the files it contains.
-- **human-entered**: typed by a person. Nothing uses this yet; it is reserved for ratings and comments.
+- **human-entered**: typed by a person, such as a rating.
 
 Anything unknown is shown as unknown.
 
 ## Limits
 
-- One Claude Code session is one run. Each message you send in it is a prompt.
-- Claude Code reports cost for a whole session, when it ends. There is no cost per prompt.
-- Claude Code's log format is not a public interface, so an update to it could need a change here.
+- One Claude Code or Codex session is one run. Each message you send in it is a prompt.
+- Claude Code reports cost for a whole session, when it ends. There is no cost per prompt. Codex reports no cost.
+- Codex often does not record a command's exit code. Its outcome is then shown as unknown.
+- Neither agent's log format is a public interface, so an update to one could need a change here.
 - A test hidden behind a pipe, such as `npm test | tail`, is marked unclear, because its exit status proves nothing.
 - Changes made by shell commands are noticed on disk while VS Code is open. They have no diff.
 - An edit saved in the editor counts as yours, although a formatter could have made it.
@@ -59,7 +76,7 @@ Anything unknown is shown as unknown.
 ## Privacy
 
 History is stored in VS Code's storage folder for the workspace. Chikaima has no telemetry and makes no network
-requests. Common kinds of keys and passwords are removed before saving. That relies on patterns, so it can miss
+requests itself. In a comparison, the agents you choose contact their own services as usual. Common kinds of keys and passwords are removed before saving. That relies on patterns, so it can miss
 unusual ones.
 
 ## Develop
