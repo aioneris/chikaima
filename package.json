@@ -2,7 +2,7 @@
   "name": "chikaima",
   "displayName": "Chikaima",
   "description": "A traceable, comparable record of what AI coding agents do in your project.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "chikaima",
   "private": true,
   "license": "MIT",
@@ -187,6 +187,20 @@
           "scope": "window",
           "description": "Extra regular expressions that identify build, lint and type-check commands an agent runs."
         },
+        "chikaima.limits.maxAgeDays": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "scope": "window",
+          "markdownDescription": "Delete runs that have not been active for this many days. `0` keeps them forever. You are asked before the first deletion."
+        },
+        "chikaima.limits.maxSizeMb": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "scope": "window",
+          "markdownDescription": "Delete the oldest runs when this project's history uses more than this many megabytes. `0` means no limit. You are asked before the first deletion, and runs active in the last day are always kept."
+        },
         "chikaima.name": {
           "type": "string",
           "default": "",
@@ -217,7 +231,7 @@
   "scripts": {
     "check": "tsc -p . && for page in timeline search file compare; do tsc --ignoreConfig --noEmit --allowJs --checkJs --strict --lib es2023,dom,dom.iterable media/common.js media/$page.js || exit 1; done",
     "test": "node --test \"test/*.test.ts\"",
-    "build": "esbuild src/extension.ts --bundle --platform=node --target=node22 --format=cjs --external:vscode --outfile=dist/extension.cjs",
+    "build": "esbuild src/extension.ts src/worker.ts --bundle --platform=node --target=node22 --format=cjs --external:vscode --outdir=dist --out-extension:.js=.cjs",
     "watch": "npm run build -- --sourcemap --watch",
     "test:editor": "npm run build && node test/editor/run.ts",
     "package": "npm run build -- --minify && npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository"
