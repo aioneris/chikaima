@@ -59,7 +59,7 @@ const ui = (() => {
     /** @type {Record<string, string>} */
     labels: {
       prompt: "Prompt", response: "Reply", tool_call: "Tool", tool_result: "Result", file_change: "File", command: "Command", test_result: "Check", commit: "Commit",
-      human_edit: "Edit", approval: "Approval", rejection: "Rejection", interrupted: "Stopped", notice: "Notice", error: "Error", gap: "Gap",
+      human_edit: "Edit", approval: "Approval", rejection: "Rejection", comment: "Comment", withdrawal: "Withdrawn", interrupted: "Stopped", notice: "Notice", error: "Error", gap: "Gap",
     },
   };
 })();

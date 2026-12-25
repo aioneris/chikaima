@@ -32,9 +32,9 @@ export class ComparePanels implements vscode.Disposable {
   private readonly comparer: Comparer;
   private readonly extensionUri: vscode.Uri;
   private readonly repository: () => Promise<string | undefined>;
-  private readonly human: Actor;
+  private readonly human: () => Actor;
 
-  constructor(store: Store, comparer: Comparer, extensionUri: vscode.Uri, repository: () => Promise<string | undefined>, human: Actor) {
+  constructor(store: Store, comparer: Comparer, extensionUri: vscode.Uri, repository: () => Promise<string | undefined>, human: () => Actor) {
     this.store = store;
     this.comparer = comparer;
     this.extensionUri = extensionUri;
@@ -100,7 +100,7 @@ export class ComparePanels implements vscode.Disposable {
       return { agent, executable, model: entry.model.trim() || null };
     }));
     const base = (await git(root, ["rev-parse", "HEAD"])).trim();
-    const id = this.comparer.start({ root, base, task: task.trim(), contestants, ...this.settings(root), human: this.human });
+    const id = this.comparer.start({ root, base, task: task.trim(), contestants, ...this.settings(root), human: this.human() });
     this.open(id);
     return id;
   }
@@ -131,7 +131,7 @@ export class ComparePanels implements vscode.Disposable {
         return void (await vscode.commands.executeCommand("chikaima.openRun", { id: message.runId }));
       case "rate":
         if (!entry) return;
-        this.store.noteComparison(entry.id, { kind: "rating", source: "human-entered", payload: { ...message.rating, by: this.human.name } });
+        this.store.noteComparison(entry.id, { kind: "rating", source: "human-entered", payload: { ...message.rating, by: this.human().name } });
         return this.refresh();
       case "diff":
         if (entry?.ref) await showChanges(comparison.root, comparison.base, entry.ref, `${entry.name}: changes`, (entry.files ?? []).map((file) => file.path));

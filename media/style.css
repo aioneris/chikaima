@@ -23,10 +23,14 @@ time, .stat, .meta, dd { font-variant-numeric: tabular-nums; }
 .link { color: var(--vscode-textLink-foreground); }
 .link:hover { text-decoration: underline; }
 
-dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 12px 20px; margin: 18px 0; padding: 14px 0; border-block: 1px solid var(--line); }
+dl { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 20px; margin: 18px 0; padding: 14px 0; border-block: 1px solid var(--line); }
+@media (min-width: 900px) { dl { grid-template-columns: repeat(6, minmax(0, 1fr)); } }
 dt { color: var(--muted); }
 dd { margin: 0; }
 dd:not(.source) { font-size: 1.1em; font-weight: 600; }
+
+.shared { margin-top: 10px; padding: 6px 10px; border-left: 3px solid var(--vscode-textLink-foreground); background: var(--vscode-textBlockQuote-background, rgba(128, 128, 128, 0.1)); }
+.review { display: flex; flex-wrap: wrap; gap: 2px 14px; }
 
 .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 16px; }
 .filters { display: flex; flex-wrap: wrap; gap: 4px; }
@@ -52,7 +56,8 @@ dd:not(.source) { font-size: 1.1em; font-weight: 600; }
 .status { display: flex; gap: 8px; white-space: nowrap; }
 .row .source { text-align: right; }
 .response .summary { white-space: normal; }
-.commit .summary, .file_change .summary, .human_edit .summary { font-weight: 600; }
+.comment .summary, .rejection .summary { white-space: normal; }
+.commit > .row .summary, .file_change > .row .summary, .human_edit > .row .summary { font-weight: 600; }
 .error .kind, .rejection .kind { color: var(--del); }
 .gap .kind, .interrupted .kind { color: var(--warn); }
 

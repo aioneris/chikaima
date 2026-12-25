@@ -8,6 +8,7 @@ const AGENTS: Record<string, string> = { "claude-code": "Claude", codex: "Codex"
 
 export function describeRun(run: RunSummary): string {
   const parts = [AGENTS[run.adapter] ?? run.adapter, ago(run.lastAt)];
+  if (run.shared) parts.unshift(`from ${run.shared.by}`);
   if (run.output !== null) parts.push(`${compact.format(run.output)} out`);
   if (run.costUsd !== null) parts.push(`$${run.costUsd.toFixed(2)}`);
   return parts.join(" · ");
@@ -42,9 +43,9 @@ export class RunsView implements vscode.TreeDataProvider<RunSummary> {
     const item = new vscode.TreeItem(run.title);
     item.id = run.id;
     item.description = describeRun(run);
-    item.contextValue = "run";
-    item.iconPath = new vscode.ThemeIcon("history");
-    item.tooltip = [run.title, run.models.join(", ") || "Model not reported", `${run.promptCount} prompt${run.promptCount === 1 ? "" : "s"}`, new Date(run.startedAt).toLocaleString()].join("\n");
+    item.contextValue = run.shared ? "sharedRun" : "run";
+    item.iconPath = new vscode.ThemeIcon(run.shared ? "organization" : "history");
+    item.tooltip = [run.title, run.models.join(", ") || "Model not reported", `${run.promptCount} prompt${run.promptCount === 1 ? "" : "s"}`, new Date(run.startedAt).toLocaleString(), ...(run.shared ? [`Shared by ${run.shared.by}`] : [])].join("\n");
     item.command = { command: "chikaima.openRun", title: "Open Run", arguments: [run] };
     return item;
   }

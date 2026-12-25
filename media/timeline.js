@@ -1,11 +1,12 @@
 // @ts-check
 (() => {
-  const { el, vscode, diffStat, clock, labels, duration, tokenText, tokenDetail, agentNames } = ui;
+  const { el, vscode, diffStat, clock, labels, duration, tokenText, tokenDetail, agentNames, moment } = ui;
   const header = /** @type {HTMLElement} */ (document.getElementById("header"));
   const timeline = /** @type {HTMLElement} */ (document.getElementById("timeline"));
 
   /** @type {any} */ let view = null;
   /** @type {string | null} */ let cwd = null;
+  let me = "";
   /** @type {Set<string>} */ const open = new Set();
   /** @type {Set<string>} */ const closed = new Set();
   /** @type {Map<string, any>} */ const details = new Map();
@@ -51,6 +52,38 @@
     return { count: files.size, additions, deletions, unknown, estimated };
   }
 
+  /** Whether a decision is about this entry, in a word. @param {string} id */
+  function verdict(id) {
+    /** @type {any[]} */ const all = view.reviews[id] ?? [];
+    if (all.length === 0) return null;
+    const names = (/** @type {any[]} */ list) => list.map((entry) => `${entry.name}${entry.via ? ` (in a file from ${entry.via})` : ""}, ${moment(entry.ts)}`).join("\n");
+    const rejected = all.filter((entry) => entry.decision === "rejection");
+    if (rejected.length > 0) return el("span", { class: "del", title: names(rejected) }, "rejected");
+    const stale = all.every((entry) => entry.outdated);
+    return el("span", { class: stale ? "warn" : "add", title: names(all) }, stale ? "changed since approval" : "approved");
+  }
+
+  /** Who decided what, and the buttons to add your own decision. @param {string} id */
+  function reviewBar(id) {
+    /** @type {any[]} */ const all = view.reviews[id] ?? [];
+    const mine = all.find((entry) => entry.name === me && !entry.via);
+    const act = (/** @type {string} */ decision, /** @type {string} */ label) =>
+      el("button", { class: "link", "data-id": `${decision}:${id}`, onclick: () => vscode.postMessage({ type: "review", target: id, decision }) }, label);
+    return el("p", { class: "review" },
+      all.map((entry) => el("span", {}, el("span", { class: entry.decision === "approval" ? "add" : "del" }, entry.decision === "approval" ? "Approved" : "Rejected"),
+        ` by ${entry.name}${entry.via ? ` in a file from ${entry.via}` : ""}`, entry.outdated && el("span", { class: "warn" }, ", files changed since"))),
+      (mine?.decision !== "approval" || mine.outdated) && act("approval", "Approve"), mine?.decision !== "rejection" && act("rejection", "Reject"), act("comment", "Comment"), mine && act("withdrawal", "Withdraw my review"));
+  }
+
+  function reviewTotals() {
+    const top = view.prompts.filter((/** @type {any} */ prompt) => !prompt.parentId && prompt.actor.type === "human");
+    const states = top.map((/** @type {any} */ prompt) => view.reviews[prompt.id] ?? []);
+    const rejected = states.filter((/** @type {any[]} */ all) => all.some((entry) => entry.decision === "rejection")).length;
+    const approved = states.filter((/** @type {any[]} */ all) => all.length > 0 && all.every((entry) => entry.decision === "approval") && !all.every((entry) => entry.outdated)).length;
+    if (Object.keys(view.reviews).length === 0) return ["Review", "Not reviewed", "", "Open a prompt to approve or reject its result."];
+    return ["Review", [`${approved} of ${top.length} approved`, rejected && `${rejected} rejected`].filter(Boolean).join(", "), "human-entered", "Counts decisions about whole prompts. Files and commits can also be reviewed one by one."];
+  }
+
   function renderHeader() {
     const { run, events, commits } = view;
     const files = fileTotals(events);
@@ -69,6 +102,7 @@
       ["Checks", checks.length === 0 ? "None seen" : [passed && `${passed} passed`, failed && `${failed} failed`, unclear && `${unclear} unclear`].filter(Boolean).join(", "),
         checks.length === 0 ? "" : mixed(checks.map((/** @type {any} */ event) => event.source)), ""],
       ["Commits", shas.size === 0 ? "None linked" : String(shas.size), shas.size === 0 ? "" : mixed(commits.map((/** @type {any} */ link) => link.source)), ""],
+      reviewTotals(),
     ];
 
     header.replaceChildren(
@@ -77,11 +111,14 @@
         `${agentNames[run.adapter] ?? run.adapter}${run.agentVersion ? ` ${run.agentVersion}` : ""}`, run.models.join(", ") || "model not reported", run.branch,
         new Date(run.startedAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }), `${duration(run.lastAt - run.startedAt)} from first to last activity`,
       ].filter(Boolean).join(" · ")),
+      ...(!run.shared ? [] : [el("p", { class: "shared" }, `Shared by ${run.shared.by}, exported ${moment(run.shared.exportedAt)}. This is their copy, and Chikaima can't check whether it was edited.`,
+        run.shared.detail === "activity" && " They left out prompts, replies, code, commands and output.")]),
       el("dl", {}, facts.map(([name, value, source, title]) => el("div", { title: title || null }, el("dt", {}, name), el("dd", {}, value), el("dd", { class: "source" }, source)))),
       el("div", { class: "toolbar" },
         el("div", { class: "filters", role: "group", "aria-label": "Show" },
           FILTERS.map(([id, label]) => el("button", { "aria-pressed": String(filter === id), onclick: () => { filter = /** @type {string} */ (id); render(); } }, label))),
-        el("button", { class: "primary", onclick: () => vscode.postMessage(view.comparisonId ? { type: "comparison", id: view.comparisonId } : { type: "checks" }) }, view.comparisonId ? "Open comparison" : "Run checks")),
+        el("div", { class: "filters" }, el("button", { onclick: () => vscode.postMessage({ type: "export" }) }, "Export"),
+          !run.shared && el("button", { class: "primary", onclick: () => vscode.postMessage(view.comparisonId ? { type: "comparison", id: view.comparisonId } : { type: "checks" }) }, view.comparisonId ? "Open comparison" : "Run checks"))),
     );
   }
 
@@ -91,7 +128,7 @@
       case "files": return event.kind === "file_change" || event.kind === "human_edit";
       case "checks": return event.kind === "command" || event.kind === "test_result";
       case "commits": return event.kind === "commit";
-      case "people": return ["human_edit", "approval", "rejection", "interrupted"].includes(event.kind);
+      case "people": return ["human_edit", "approval", "rejection", "comment", "withdrawal", "interrupted"].includes(event.kind);
       case "problems": return event.kind === "error" || event.kind === "gap" || event.kind === "rejection" || event.facts.ok === false;
       default: return true;
     }
@@ -135,7 +172,9 @@
     if (payload === null) return el("p", { class: "muted" }, "This is no longer in the history.");
     const parts = [];
     const { facts, kind } = event;
+    if (kind === "file_change" || kind === "commit") parts.push(reviewBar(event.id));
     if (payload.text) parts.push(block(payload.text));
+    if (facts.review && facts.via) parts.push(el("p", { class: "muted" }, `This review came in a file from ${facts.via.by}. Chikaima can't check who wrote it.`));
     if (payload.message) parts.push(block(payload.message));
     if (payload.command) parts.push(block(payload.command, "Command"));
     else if (payload.input && Object.keys(payload.input).length > 0) parts.push(block(JSON.stringify(payload.input, null, 2), "Input"));
@@ -144,6 +183,7 @@
       parts.push(el("p", {}, el("button", { class: "link", onclick: () => vscode.postMessage({ type: "openFile", path: facts.path }) }, "Open file"), " · ",
         el("button", { class: "link", onclick: () => vscode.postMessage({ type: "fileHistory", path: facts.path }) }, "File history")));
       if (payload.diff) parts.push(diffBlock(payload.diff));
+      else if (view.run.shared?.detail === "activity") parts.push(el("p", { class: "muted" }, "The code was not shared."));
       else if (kind === "file_change") parts.push(el("p", { class: "muted" }, "The agent did not report this change. Chikaima saw it on disk, so it has no diff."));
       if (facts.candidates > 1) parts.push(el("p", { class: "warn" }, `${facts.candidates} runs were active, so any of them could have made this change.`));
       if (kind === "human_edit") parts.push(el("p", { class: "muted" }, "Saved from the editor. A formatter or another extension could also have made this change."));
@@ -173,7 +213,7 @@
         el("time", {}, clock(event.ts)),
         el("span", { class: "kind" }, event.kind === "test_result" && event.facts.category === "build" ? "Build" : labels[event.kind] ?? event.kind),
         el("span", { class: "summary" }, path ? shortPath(path) : cwd ? event.summary.replaceAll(`${cwd}/`, "") : event.summary),
-        el("span", { class: "status" }, status(result ?? event), who && el("span", { class: "muted" }, who)),
+        el("span", { class: "status" }, verdict(event.id), status(result ?? event), who && el("span", { class: "muted" }, who)),
         el("span", { class: "source" }, event.kind === "commit" ? event.facts.linkSource : event.source)),
       isOpen && el("div", { class: "detail" }, detail(event), result && detail(result)),
       nested.length > 0 && el("ol", {}, nested));
@@ -185,7 +225,7 @@
     const inside = index.all(prompt.id);
     const files = fileTotals(inside);
     const isOpen = filter !== "all" || open.has(prompt.id) || (latest && !closed.has(prompt.id));
-    const last = Math.max(prompt.ts, ...inside.slice(-1).map((/** @type {any} */ event) => event.ts));
+    const last = inside.reduce((/** @type {number} */ max, /** @type {any} */ event) => (event.facts.review ? max : Math.max(max, event.ts)), prompt.ts);
     const rows = isOpen ? eventRows(events, index, index.unplaced.get(prompt.id) ?? []) : [];
     if (filter !== "all" && rows.length === 0) return null;
     const full = `text:${prompt.id}`;
@@ -200,11 +240,12 @@
       },
         el("span", { class: "who" }, prompt.actor.type === "human" ? prompt.actor.name : "Subagent"),
         el("span", { class: "title" }, prompt.title),
-        el("span", { class: "meta", title: tokenDetail(prompt) },
+        el("span", { class: "meta", title: tokenDetail(prompt) }, verdict(prompt.id), view.reviews[prompt.id] && " · ",
           [clock(prompt.ts), duration(last - prompt.ts), tokenText(prompt), files.count > 0 && `${files.count} file${files.count === 1 ? "" : "s"}`].filter(Boolean).join(" · "))),
       isOpen && filter === "all" && el("div", { class: "prompt-text" },
+        !prompt.parentId && reviewBar(prompt.id),
         !prompt.parentKnown && el("p", { class: "warn" }, "The prompt that started this subagent was not recorded."),
-        el("button", { class: "link", onclick: () => { if (!open.delete(full)) { open.add(full); if (!details.has(prompt.id)) vscode.postMessage({ type: "detail", id: prompt.id, of: "prompt" }); } render(); } },
+        view.run.shared?.detail !== "activity" && el("button", { class: "link", onclick: () => { if (!open.delete(full)) { open.add(full); if (!details.has(prompt.id)) vscode.postMessage({ type: "detail", id: prompt.id, of: "prompt" }); } render(); } },
           open.has(full) ? "Hide full prompt" : "Show full prompt"),
         open.has(full) && (details.has(prompt.id) ? block(details.get(prompt.id)?.text ?? "") : el("p", { class: "muted" }, "Loading…"))),
       isOpen && el("ol", { class: "events" }, rows),
@@ -323,6 +364,7 @@
     if (data.type === "run") {
       view = { ...data.view, comparisonId: data.comparisonId };
       cwd = data.cwd;
+      me = data.me;
     } else if (data.type === "detail") {
       details.set(data.id, data.payload);
     } else if (data.type === "reveal") {
