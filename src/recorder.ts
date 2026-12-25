@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { spawn } from "node:child_process";
 import { userInfo } from "node:os";
 import { isAbsolute, relative, sep } from "node:path";
 
@@ -7,11 +6,13 @@ import * as vscode from "vscode";
 
 import type { AgentAdapter } from "./adapters/types.ts";
 import { compileRules, DEFAULT_BUILD_PATTERNS, DEFAULT_TEST_PATTERNS } from "./core/classify.ts";
+import type { Check } from "./core/compare.ts";
 import { CommitLinker } from "./core/commits.ts";
 import { ignoredPaths, repositoryRoot, trackedPaths } from "./core/git.ts";
 import { writeActivePrompt } from "./core/hook.ts";
 import { stableId } from "./core/ids.ts";
 import { Ingester } from "./core/ingest.ts";
+import { run as runProcess } from "./core/process.ts";
 import type { Store } from "./core/store.ts";
 import type { Actor, EventItem } from "./core/types.ts";
 
@@ -21,15 +22,8 @@ const DISK_SETTLE_MS = 5_000;
 /** How long after a run a person's edit still counts as follow-up to it. */
 const FOLLOW_UP_MS = 30 * 60_000;
 const CHECK_TIMEOUT_MS = 15 * 60_000;
-const OUTPUT_LIMIT = 200_000;
 
 const DISK: Actor = { type: "system", name: "Unknown (seen on disk)", model: null, provider: null };
-
-export interface Check {
-  name: string;
-  kind: "test" | "build";
-  command: string;
-}
 
 export function localHuman(): Actor {
   let name = "You";
@@ -56,14 +50,16 @@ export class Recorder implements vscode.Disposable {
   private timer: NodeJS.Timeout | undefined;
   private ticking: Promise<void> | null = null;
   private disposed = false;
+  private readonly worktrees: () => string[];
   private readonly store: Store;
   private readonly log: vscode.LogOutputChannel;
 
-  constructor(store: Store, adapters: AgentAdapter[], log: vscode.LogOutputChannel) {
+  constructor(store: Store, adapters: AgentAdapter[], log: vscode.LogOutputChannel, worktrees: () => string[]) {
     this.store = store;
     this.log = log;
+    this.worktrees = worktrees;
     this.linker = new CommitLinker(store);
-    this.ingester = new Ingester(store, adapters, () => this.folders(), () => {
+    this.ingester = new Ingester(store, adapters, () => [...this.folders(), ...worktrees()], () => {
       const settings = vscode.workspace.getConfiguration("chikaima");
       return {
         human: this.human,
@@ -113,7 +109,7 @@ export class Recorder implements vscode.Disposable {
   }
 
   private async work(): Promise<void> {
-    if (!this.store.isRecording()) {
+    if (!this.store.isRecording() && this.worktrees().length === 0) {
       this.diskChanges.clear();
       await this.announce(null);
       return;
@@ -126,8 +122,14 @@ export class Recorder implements vscode.Disposable {
     const now = Date.now();
     for (const root of await this.repositories()) for (const run of await this.linker.link(root, now)) changed.add(run);
     for (const run of await this.settleDiskChanges(now)) changed.add(run);
-    const active = this.ingester.activePrompts(now);
+    const active = this.ingester.activePrompts(now).filter(({ runId }) => !this.store.isCompared(runId));
     await this.announce(this.store.isRecording() && active.length === 1 ? active[0]!.promptId : null);
+    if (changed.size > 0 && !this.disposed) this.changes.fire(changed);
+  }
+
+  /** Reads everything agents have written up to this moment. */
+  async readHistory(): Promise<void> {
+    const changed = await this.ingester.drain();
     if (changed.size > 0 && !this.disposed) this.changes.fire(changed);
   }
 
@@ -182,7 +184,7 @@ export class Recorder implements vscode.Disposable {
     this.saves.set(path, Date.now());
     if (!this.dirty.delete(path) || !this.store.isRecording() || document.uri.scheme !== "file" || !this.isProjectFile(path)) return;
     const now = Date.now();
-    const run = this.store.runs().find((candidate) => now - candidate.lastAt < FOLLOW_UP_MS);
+    const run = this.store.runs().find((candidate) => now - candidate.lastAt < FOLLOW_UP_MS && !this.store.isCompared(candidate.id));
     const promptId = run ? this.store.latestPrompt(run.id) : null;
     if (!run || !promptId) return;
     this.append(run.id, {
@@ -234,20 +236,19 @@ export class Recorder implements vscode.Disposable {
   }
 
   /** Runs the configured checks one after another and attaches the results to the run's latest prompt. */
-  async runChecks(runId: string, checks: Check[], cwd: string, token: vscode.CancellationToken, progress: (check: Check) => void): Promise<number> {
+  async runChecks(runId: string, checks: Check[], cwd: string, signal: AbortSignal, progress: (check: Check) => void): Promise<number> {
     let failures = 0;
     for (const check of checks) {
-      if (token.isCancellationRequested) break;
+      if (signal.aborted) break;
       progress(check);
-      const startedAt = Date.now();
-      const result = await runCommand(check.command, cwd, token);
-      if (token.isCancellationRequested) break;
+      const result = await runProcess(check.command, { cwd, signal, timeoutMs: CHECK_TIMEOUT_MS });
+      if (signal.aborted) break;
       if (result.exitCode !== 0) failures++;
       const ok = result.exitCode === null ? null : result.exitCode === 0;
       const word = result.timedOut ? "timed out" : ok === null ? "did not finish" : ok ? "passed" : "failed";
       this.append(runId, {
         kind: "test_result", promptId: this.store.latestPrompt(runId), actor: this.human, source: "reported", summary: `${check.name} ${word}`,
-        payload: { category: check.kind, name: check.name, command: check.command, ok, exitCode: result.exitCode, durationMs: Date.now() - startedAt, output: result.output, configured: true },
+        payload: { category: check.kind, name: check.name, command: check.command, ok, exitCode: result.exitCode, durationMs: result.durationMs, output: result.output, configured: true },
       });
     }
     return failures;
@@ -265,41 +266,4 @@ export class Recorder implements vscode.Disposable {
     await this.ticking;
     await this.announce(null).catch(() => undefined);
   }
-}
-
-function runCommand(command: string, cwd: string, token: vscode.CancellationToken): Promise<{ exitCode: number | null; output: string; timedOut: boolean }> {
-  return new Promise((resolve) => {
-    const windows = process.platform === "win32";
-    const child = spawn(command, { cwd, shell: true, detached: !windows, stdio: ["ignore", "pipe", "pipe"] });
-    let output = "";
-    let timedOut = false;
-    // The end of the output is where test runners print their summary.
-    const collect = (data: string) => (output = (output + data).slice(-OUTPUT_LIMIT));
-    child.stdout.setEncoding("utf8").on("data", collect);
-    child.stderr.setEncoding("utf8").on("data", collect);
-    const kill = () => {
-      try {
-        // The shell starts other processes, so stop the group it leads.
-        if (windows || !child.pid) child.kill();
-        else process.kill(-child.pid, "SIGTERM");
-      } catch {
-        // Already gone.
-      }
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      kill();
-    }, CHECK_TIMEOUT_MS);
-    const cancel = token.onCancellationRequested(kill);
-    const finish = (exitCode: number | null) => {
-      clearTimeout(timer);
-      cancel.dispose();
-      resolve({ exitCode, output, timedOut });
-    };
-    child.on("error", (error) => {
-      output += String(error);
-      finish(null);
-    });
-    child.on("close", finish);
-  });
 }

@@ -2,7 +2,7 @@
   "name": "chikaima",
   "displayName": "Chikaima",
   "description": "A traceable, comparable record of what AI coding agents do in your project.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "chikaima",
   "private": true,
   "license": "MIT",
@@ -36,6 +36,9 @@
       { "command": "chikaima.search", "title": "Search History", "category": "Chikaima", "icon": "$(search)" },
       { "command": "chikaima.fileHistory", "title": "Show Agent History of File", "category": "Chikaima", "icon": "$(history)" },
       { "command": "chikaima.findCommit", "title": "Find Run for Commit…", "category": "Chikaima", "icon": "$(git-commit)" },
+      { "command": "chikaima.compare", "title": "Compare Agents…", "category": "Chikaima", "icon": "$(git-compare)" },
+      { "command": "chikaima.openComparison", "title": "Open Comparison", "category": "Chikaima" },
+      { "command": "chikaima.deleteComparison", "title": "Delete Comparison…", "category": "Chikaima", "icon": "$(trash)" },
       { "command": "chikaima.importSession", "title": "Import Past Session…", "category": "Chikaima", "icon": "$(cloud-download)" },
       { "command": "chikaima.runChecks", "title": "Run Checks", "category": "Chikaima", "icon": "$(beaker)" },
       { "command": "chikaima.deleteRun", "title": "Delete Run…", "category": "Chikaima", "icon": "$(trash)" },
@@ -57,6 +60,12 @@
           "id": "chikaima.runs",
           "name": "Runs",
           "icon": "media/icon.svg"
+        },
+        {
+          "id": "chikaima.comparisons",
+          "name": "Comparisons",
+          "icon": "media/icon.svg",
+          "visibility": "collapsed"
         }
       ]
     },
@@ -68,13 +77,18 @@
       },
       {
         "view": "chikaima.runs",
-        "contents": "Recording. Send Claude Code a prompt in this project and the run will appear here.\n[Import Past Session](command:chikaima.importSession)",
+        "contents": "Recording. Send Claude Code or Codex a prompt in this project and the run will appear here.\n[Import Past Session](command:chikaima.importSession)",
         "when": "chikaima.ready && chikaima.recording"
       },
       {
         "view": "chikaima.runs",
         "contents": "Open a folder to record agent runs.",
         "when": "workspaceFolderCount == 0"
+      },
+      {
+        "view": "chikaima.comparisons",
+        "contents": "Give two agents the same task and judge the results with your project's own tests.\n[Compare Agents](command:chikaima.compare)",
+        "when": "chikaima.ready"
       }
     ],
     "menus": {
@@ -83,11 +97,13 @@
         { "command": "chikaima.pauseRecording", "when": "view == chikaima.runs && chikaima.recording", "group": "navigation@1" },
         { "command": "chikaima.search", "when": "view == chikaima.runs && chikaima.ready", "group": "navigation@2" },
         { "command": "chikaima.findCommit", "when": "view == chikaima.runs && chikaima.ready", "group": "navigation@3" },
-        { "command": "chikaima.importSession", "when": "view == chikaima.runs && chikaima.ready", "group": "1_history@3" }
+        { "command": "chikaima.importSession", "when": "view == chikaima.runs && chikaima.ready", "group": "1_history@3" },
+        { "command": "chikaima.compare", "when": "view == chikaima.comparisons && chikaima.ready", "group": "navigation@1" }
       ],
       "view/item/context": [
         { "command": "chikaima.runChecks", "when": "view == chikaima.runs && viewItem == run", "group": "inline@1" },
-        { "command": "chikaima.deleteRun", "when": "view == chikaima.runs && viewItem == run", "group": "z_delete@1" }
+        { "command": "chikaima.deleteRun", "when": "view == chikaima.runs && viewItem == run", "group": "z_delete@1" },
+        { "command": "chikaima.deleteComparison", "when": "view == chikaima.comparisons && viewItem == comparison", "group": "z_delete@1" }
       ],
       "commandPalette": [
         { "command": "chikaima.startRecording", "when": "chikaima.ready && !chikaima.recording" },
@@ -100,7 +116,10 @@
         { "command": "chikaima.runChecks", "when": "chikaima.ready" },
         { "command": "chikaima.deleteRun", "when": "chikaima.ready" },
         { "command": "chikaima.installHook", "when": "chikaima.ready" },
-        { "command": "chikaima.removeHook", "when": "chikaima.ready" }
+        { "command": "chikaima.removeHook", "when": "chikaima.ready" },
+        { "command": "chikaima.compare", "when": "chikaima.ready" },
+        { "command": "chikaima.openComparison", "when": "false" },
+        { "command": "chikaima.deleteComparison", "when": "false" }
       ],
       "explorer/context": [
         { "command": "chikaima.fileHistory", "when": "resourceScheme == file && chikaima.ready && !explorerResourceIsFolder", "group": "4_timeline@9" }
@@ -116,7 +135,7 @@
           "type": "array",
           "scope": "resource",
           "default": [],
-          "markdownDescription": "Commands that **Chikaima: Run Checks** runs to test a run's result, for example `{ \"name\": \"Unit tests\", \"kind\": \"test\", \"command\": \"npm test\" }`. They run in the workspace folder, only when you ask.",
+          "markdownDescription": "Commands that **Chikaima: Run Checks** runs to test a run's result, for example `{ \"name\": \"Unit tests\", \"kind\": \"test\", \"command\": \"npm test\" }`. They run in the workspace folder when you ask, and in each agent's worktree at the end of a comparison.",
           "items": {
             "type": "object",
             "required": [
@@ -159,12 +178,30 @@
           "default": [],
           "scope": "window",
           "description": "Extra regular expressions that identify build, lint and type-check commands an agent runs."
+        },
+        "chikaima.worktreeSetup": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "Command that prepares a new worktree before an agent starts in a comparison, for example \"npm ci\". Worktrees do not include ignored files, such as installed dependencies."
+        },
+        "chikaima.claudeCodePath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Path to the Claude Code program used in comparisons. Leave empty to find it automatically."
+        },
+        "chikaima.codexPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Path to the Codex program used in comparisons. Leave empty to find it automatically."
         }
       }
     }
   },
   "scripts": {
-    "check": "tsc -p . && for page in timeline search file; do tsc --ignoreConfig --noEmit --allowJs --checkJs --strict --lib es2023,dom,dom.iterable media/common.js media/$page.js || exit 1; done",
+    "check": "tsc -p . && for page in timeline search file compare; do tsc --ignoreConfig --noEmit --allowJs --checkJs --strict --lib es2023,dom,dom.iterable media/common.js media/$page.js || exit 1; done",
     "test": "node --test \"test/*.test.ts\"",
     "build": "esbuild src/extension.ts --bundle --platform=node --target=node22 --format=cjs --external:vscode --outfile=dist/extension.cjs",
     "watch": "npm run build -- --sourcemap --watch",

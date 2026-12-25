@@ -47,6 +47,8 @@ export interface PromptItem extends Stamped {
   type: "prompt";
   /** The tool call that sent this prompt, for a subagent. */
   parentEventId: string | null;
+  /** The prompt that sent this one, when the agent names that instead of a tool call. */
+  parentPromptId?: string | null;
   actor: Actor;
   title: string;
   text: string;
