@@ -1,0 +1,342 @@
+// @ts-check
+/* Runs inside the timeline webview. All recorded text is set with textContent, never as HTML. */
+(() => {
+  // @ts-ignore: provided by VS Code
+  const vscode = acquireVsCodeApi();
+  const header = /** @type {HTMLElement} */ (document.getElementById("header"));
+  const timeline = /** @type {HTMLElement} */ (document.getElementById("timeline"));
+
+  /** @type {any} */ let view = null;
+  /** @type {string | null} */ let cwd = null;
+  /** @type {Set<string>} */ const open = new Set();
+  /** @type {Set<string>} */ const closed = new Set();
+  /** @type {Map<string, any>} */ const details = new Map();
+  let filter = "all";
+
+  const FILTERS = [
+    ["all", "Everything"],
+    ["files", "Files"],
+    ["checks", "Commands & tests"],
+    ["commits", "Commits"],
+    ["people", "People"],
+    ["problems", "Problems"],
+  ];
+  const METHODS = {
+    trailer: "matched by Prompt-Id in the commit message",
+    "command-output": "matched by the agent's git output",
+    files: "matched by the files it changed",
+    time: "matched by time only",
+  };
+  const LABELS = {
+    response: "Reply", tool_call: "Tool", tool_result: "Result", file_change: "File", command: "Command", test_result: "Check", commit: "Commit",
+    human_edit: "Edit", approval: "Approval", rejection: "Rejection", interrupted: "Stopped", notice: "Notice", error: "Error", gap: "Gap",
+  };
+
+  const number = new Intl.NumberFormat();
+  const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+
+  /** @param {string} tag @param {Record<string, any>} [props] @param {...any} children */
+  function el(tag, props = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(props)) {
+      if (value === undefined || value === null || value === false) continue;
+      if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+      else if (key === "class") node.className = value;
+      else node.setAttribute(key, value === true ? "" : String(value));
+    }
+    node.append(...children.flat().filter((child) => child !== null && child !== undefined && child !== false && child !== ""));
+    return node;
+  }
+
+  /** @param {string} path */
+  const shortPath = (path) => (cwd && (path.startsWith(cwd + "/") || path.startsWith(cwd + "\\")) ? path.slice(cwd.length + 1) : path);
+  /** @param {number} ts */
+  const clock = (ts) => new Date(ts).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  /** @param {number} ms */
+  function duration(ms) {
+    const seconds = Math.round(ms / 1000);
+    if (seconds < 60) return `${seconds}s`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+    return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+  }
+
+  /** @param {any} entry */
+  function tokenText(entry) {
+    if (entry.input === null && entry.output === null) return "tokens not reported";
+    const input = (entry.input ?? 0) + (entry.cacheRead ?? 0) + (entry.cacheWrite ?? 0);
+    return `${compact.format(input)} in · ${entry.output === null ? "?" : compact.format(entry.output)} out`;
+  }
+  /** @param {any} entry */
+  function tokenDetail(entry) {
+    const show = (/** @type {number | null} */ value) => (value === null ? "not reported" : number.format(value));
+    return `New input: ${show(entry.input)}\nRead from cache: ${show(entry.cacheRead)}\nWritten to cache: ${show(entry.cacheWrite)}\nOutput: ${show(entry.output)}`;
+  }
+
+  /** One label for several values. @param {string[]} sources */
+  const mixed = (sources) => (sources.every((source) => source === sources[0]) ? sources[0] : "partly inferred");
+
+  /** @param {any[]} events */
+  function fileTotals(events) {
+    const files = new Set();
+    let additions = 0;
+    let deletions = 0;
+    let unknown = 0;
+    let estimated = false;
+    for (const event of events) {
+      if (event.kind !== "file_change") continue;
+      files.add(event.facts.path);
+      if (event.facts.additions === null && event.facts.deletions === null) unknown++;
+      additions += event.facts.additions ?? 0;
+      deletions += event.facts.deletions ?? 0;
+      if (event.source === "estimated") estimated = true;
+    }
+    return { count: files.size, additions, deletions, unknown, estimated };
+  }
+
+  /** @param {number | null} additions @param {number | null} deletions */
+  function diffStat(additions, deletions) {
+    if (additions === null && deletions === null) return el("span", { class: "muted" }, "size unknown");
+    return el("span", { class: "stat" }, el("span", { class: "add" }, `+${additions ?? "?"}`), " ", el("span", { class: "del" }, `−${deletions ?? "?"}`));
+  }
+
+  function renderHeader() {
+    const { run, events, commits } = view;
+    const files = fileTotals(events);
+    const checks = events.filter((/** @type {any} */ event) => event.kind === "test_result");
+    const passed = checks.filter((/** @type {any} */ event) => event.facts.ok === true).length;
+    const failed = checks.filter((/** @type {any} */ event) => event.facts.ok === false).length;
+    const unclear = checks.length - passed - failed;
+    const shas = new Set(commits.map((/** @type {any} */ link) => link.sha));
+
+    const facts = [
+      ["Tokens", tokenText(run), run.input === null ? "" : "reported", tokenDetail(run)],
+      ["Cost", run.costUsd === null ? "Not reported" : `$${run.costUsd.toFixed(2)}${run.costPartial ? " or more" : ""}`, run.costUsd === null ? "" : "reported, whole session",
+        run.costUsd === null ? "Claude Code reports cost when a session ends. Chikaima does not guess it." : "Claude Code reports cost for a whole session, not for each prompt."],
+      ["Files", files.count === 0 ? "None changed" : el("span", {}, `${files.count} · `, diffStat(files.additions, files.deletions)),
+        files.unknown > 0 ? `${files.unknown} of unknown size` : files.count === 0 ? "" : files.estimated ? "partly estimated" : "reported", ""],
+      ["Checks", checks.length === 0 ? "None seen" : [passed && `${passed} passed`, failed && `${failed} failed`, unclear && `${unclear} unclear`].filter(Boolean).join(", "),
+        checks.length === 0 ? "" : mixed(checks.map((/** @type {any} */ event) => event.source)), ""],
+      ["Commits", shas.size === 0 ? "None linked" : String(shas.size), shas.size === 0 ? "" : mixed(commits.map((/** @type {any} */ link) => link.source)), ""],
+    ];
+
+    header.replaceChildren(
+      el("h1", {}, run.title),
+      el("p", { class: "muted" }, [
+        `Claude Code${run.agentVersion ? ` ${run.agentVersion}` : ""}`, run.models.join(", ") || "model not reported", run.branch,
+        new Date(run.startedAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }), `${duration(run.lastAt - run.startedAt)} from first to last activity`,
+      ].filter(Boolean).join(" · ")),
+      el("dl", {}, facts.map(([name, value, source, title]) => el("div", { title: title || null }, el("dt", {}, name), el("dd", {}, value), el("dd", { class: "source" }, source)))),
+      el("div", { class: "toolbar" },
+        el("div", { class: "filters", role: "group", "aria-label": "Show" },
+          FILTERS.map(([id, label]) => el("button", { "aria-pressed": String(filter === id), onclick: () => { filter = /** @type {string} */ (id); render(); } }, label))),
+        el("button", { class: "primary", onclick: () => vscode.postMessage({ type: "checks" }) }, "Run checks")),
+    );
+  }
+
+  /** @param {any} event */
+  function matches(event) {
+    switch (filter) {
+      case "files": return event.kind === "file_change" || event.kind === "human_edit";
+      case "checks": return event.kind === "command" || event.kind === "test_result";
+      case "commits": return event.kind === "commit";
+      case "people": return ["human_edit", "approval", "rejection", "interrupted"].includes(event.kind);
+      case "problems": return event.kind === "error" || event.kind === "gap" || event.kind === "rejection" || event.facts.ok === false;
+      default: return true;
+    }
+  }
+
+  /** @param {any} event */
+  function status(event) {
+    const { facts, kind } = event;
+    if (kind === "file_change" || kind === "human_edit") {
+      return [(facts.operation === "create" || facts.operation === "delete") && el("span", { class: "muted" }, facts.operation === "create" ? "new" : "deleted"), kind === "file_change" && diffStat(facts.additions, facts.deletions)];
+    }
+    if (kind === "test_result") return facts.ok === null ? el("span", { class: "warn" }, "unclear") : facts.ok ? el("span", { class: "add" }, "passed") : el("span", { class: "del" }, "failed");
+    if (facts.ok === false) return el("span", { class: "del" }, typeof facts.exitCode === "number" ? `exit ${facts.exitCode}` : "failed");
+    if (facts.background) return el("span", { class: "muted" }, "in background");
+    if (kind === "commit") return el("code", {}, facts.sha.slice(0, 8));
+    return null;
+  }
+
+  /** @param {string} id @param {"prompt" | "event"} of */
+  function toggle(id, of) {
+    if (open.delete(id)) return render();
+    open.add(id);
+    if (!details.has(id)) vscode.postMessage({ type: "detail", id, of });
+    render();
+  }
+
+  /** @param {string} text @param {string} [title] */
+  const block = (text, title) => el("div", { class: "block" }, title && el("div", { class: "source" }, title), el("pre", { tabindex: "0" }, text));
+
+  /** @param {string} diff */
+  function diffBlock(diff) {
+    const lines = diff.split("\n").map((line) =>
+      el("span", { class: line.startsWith("@@") ? "hunk" : line.startsWith("+") ? "line-add" : line.startsWith("-") ? "line-del" : "" }, `${line}\n`));
+    return el("pre", { class: "diff", tabindex: "0" }, lines);
+  }
+
+  /** @param {any} event */
+  function detail(event) {
+    const payload = details.get(event.id);
+    if (payload === undefined) return el("p", { class: "muted" }, "Loading…");
+    if (payload === null) return el("p", { class: "muted" }, "This is no longer in the history.");
+    const parts = [];
+    const { facts, kind } = event;
+    if (payload.text) parts.push(block(payload.text));
+    if (payload.message) parts.push(block(payload.message));
+    if (payload.command) parts.push(block(payload.command, "Command"));
+    else if (payload.input && Object.keys(payload.input).length > 0) parts.push(block(JSON.stringify(payload.input, null, 2), "Input"));
+    if (payload.output) parts.push(block(payload.output, "Output"));
+    if (kind === "file_change" || kind === "human_edit") {
+      parts.push(el("p", {}, el("button", { class: "link", onclick: () => vscode.postMessage({ type: "openFile", path: facts.path }) }, "Open file")));
+      if (payload.diff) parts.push(diffBlock(payload.diff));
+      else if (kind === "file_change") parts.push(el("p", { class: "muted" }, "The agent did not report this change. Chikaima saw it on disk, so it has no diff."));
+      if (facts.candidates > 1) parts.push(el("p", { class: "warn" }, `${facts.candidates} runs were active, so any of them could have made this change.`));
+      if (kind === "human_edit") parts.push(el("p", { class: "muted" }, "Saved from the editor. A formatter or another extension could also have made this change."));
+    }
+    if (kind === "commit") {
+      const how = /** @type {Record<string, string>} */ (METHODS)[facts.method];
+      parts.push(el("p", { class: "muted" }, `By ${facts.author}. Link ${facts.linkSource}: ${how}. `, el("button", { class: "link", onclick: () => vscode.postMessage({ type: "copy", text: facts.sha }) }, "Copy SHA")));
+      if (payload.body) parts.push(block(payload.body));
+      parts.push(el("ul", { class: "files" }, (facts.files ?? []).map((/** @type {any} */ file) => el("li", {}, el("span", {}, file.path), diffStat(file.additions, file.deletions)))));
+    }
+    if (kind === "gap") parts.push(el("p", { class: "muted" }, `Recording was off from ${new Date(facts.from).toLocaleString()} to ${new Date(facts.to).toLocaleString()}. Import this session to fill the gap.`));
+    if (kind === "test_result" && facts.ok === null) parts.push(el("p", { class: "muted" }, "The command's exit status does not show whether this check passed."));
+    if (facts.scope) parts.push(el("p", { class: "muted" }, `Scope: ${facts.scope}`));
+    return parts.length > 0 ? parts : el("p", { class: "muted" }, "Nothing more was recorded.");
+  }
+
+  /** @param {any} event @param {any[]} nested @param {any} [result] The outcome of a tool call, shown in the same row. */
+  function row(event, nested, result) {
+    const isOpen = open.has(event.id);
+    const path = event.facts.path;
+    const who = event.actor.type === "human" ? event.actor.name : event.actor.type === "system" && event.kind === "file_change" ? "source unknown" : null;
+    return el("li", { class: `event ${event.kind}` },
+      el("button", { class: "row", "data-id": event.id, "aria-expanded": String(isOpen), onclick: () => {
+        if (result && !details.has(result.id)) vscode.postMessage({ type: "detail", id: result.id, of: "event" });
+        toggle(event.id, "event");
+      } },
+        el("time", {}, clock(event.ts)),
+        el("span", { class: "kind" }, event.kind === "test_result" && event.facts.category === "build" ? "Build" : /** @type {Record<string, string>} */ (LABELS)[event.kind] ?? event.kind),
+        el("span", { class: "summary" }, path ? shortPath(path) : cwd ? event.summary.replaceAll(`${cwd}/`, "") : event.summary),
+        el("span", { class: "status" }, status(result ?? event), who && el("span", { class: "muted" }, who)),
+        el("span", { class: "source" }, event.kind === "commit" ? event.facts.linkSource : event.source)),
+      isOpen && el("div", { class: "detail" }, detail(event), result && detail(result)),
+      nested.length > 0 && el("ol", {}, nested));
+  }
+
+  /** @param {any} prompt @param {any} index @param {boolean} latest */
+  function promptSection(prompt, index, latest) {
+    const events = index.events.get(prompt.id) ?? [];
+    const inside = index.all(prompt.id);
+    const files = fileTotals(inside);
+    const isOpen = filter !== "all" || open.has(prompt.id) || (latest && !closed.has(prompt.id));
+    const last = Math.max(prompt.ts, ...inside.slice(-1).map((/** @type {any} */ event) => event.ts));
+    const rows = isOpen ? eventRows(events, index) : [];
+    if (filter !== "all" && rows.length === 0) return null;
+    const full = `text:${prompt.id}`;
+
+    return el("section", { class: prompt.parentId || prompt.actor.type === "agent" ? "prompt sub" : "prompt" },
+      el("button", {
+        class: "prompt-head", "data-id": prompt.id, "aria-expanded": String(isOpen),
+        onclick: () => {
+          if (isOpen) { open.delete(prompt.id); closed.add(prompt.id); } else { open.add(prompt.id); closed.delete(prompt.id); }
+          render();
+        },
+      },
+        el("span", { class: "who" }, prompt.actor.type === "human" ? prompt.actor.name : "Subagent"),
+        el("span", { class: "title" }, prompt.title),
+        el("span", { class: "meta", title: tokenDetail(prompt) },
+          [clock(prompt.ts), duration(last - prompt.ts), tokenText(prompt), files.count > 0 && `${files.count} file${files.count === 1 ? "" : "s"}`].filter(Boolean).join(" · "))),
+      isOpen && filter === "all" && el("div", { class: "prompt-text" },
+        !prompt.parentKnown && el("p", { class: "warn" }, "The prompt that started this subagent was not recorded."),
+        el("button", { class: "link", onclick: () => { if (!open.delete(full)) { open.add(full); if (!details.has(prompt.id)) vscode.postMessage({ type: "detail", id: prompt.id, of: "prompt" }); } render(); } },
+          open.has(full) ? "Hide full prompt" : "Show full prompt"),
+        open.has(full) && (details.has(prompt.id) ? block(details.get(prompt.id)?.text ?? "") : el("p", { class: "muted" }, "Loading…"))),
+      isOpen && el("ol", { class: "events" }, rows),
+      isOpen && rows.length === 0 && el("p", { class: "muted" }, "No activity recorded for this prompt yet."));
+  }
+
+  /** A tool call, its result and its effects read as one step, so results sit under the call that caused them.
+   * @param {any[]} events @param {any} index @returns {any[]} */
+  function eventRows(events, index) {
+    const out = [];
+    for (const event of events) {
+      if (event.kind === "session_cost") continue;
+      if (filter !== "all") {
+        if (matches(event)) out.push(row(event, []));
+        out.push(...(index.subagents.get(event.id) ?? []).map((/** @type {any} */ prompt) => promptSection(prompt, index, false)).filter(Boolean).map((/** @type {any} */ node) => el("li", {}, node)));
+        continue;
+      }
+      if (event.parentId && index.ids.has(event.parentId)) continue;
+      const nest = (/** @type {any} */ parent) => {
+        /** @type {any[]} */ const children = (index.children.get(parent.id) ?? []).filter((/** @type {any} */ child) => child.kind !== "tool_result").flatMap((/** @type {any} */ child) => step(child));
+        return children.concat((index.subagents.get(parent.id) ?? []).map((/** @type {any} */ prompt) => el("li", {}, promptSection(prompt, index, false))));
+      };
+      /** @type {(event: any) => any[]} */
+      const step = (current) => {
+        const effects = index.children.get(current.id) ?? [];
+        // The command event repeats the call and adds the outcome, so it stands in for the call.
+        if (current.kind === "tool_call" && effects.some((/** @type {any} */ effect) => effect.kind === "command")) return nest(current);
+        return [row(current, nest(current), effects.find((/** @type {any} */ effect) => effect.kind === "tool_result"))];
+      };
+      out.push(...step(event));
+    }
+    return out;
+  }
+
+  function buildIndex() {
+    /** @type {Map<string | null, any[]>} */ const events = new Map();
+    /** @type {Map<string, any[]>} */ const children = new Map();
+    /** @type {Map<string, any[]>} */ const subagents = new Map();
+    /** @type {Map<string, any[]>} */ const nestedPrompts = new Map();
+    const ids = new Set(view.events.map((/** @type {any} */ event) => event.id));
+    const push = (/** @type {Map<any, any[]>} */ map, /** @type {any} */ key, /** @type {any} */ value) => (map.has(key) ? map.get(key)?.push(value) : map.set(key, [value]));
+    for (const event of view.events) {
+      push(events, event.promptId, event);
+      if (event.parentId) push(children, event.parentId, event);
+    }
+    for (const prompt of view.prompts) {
+      if (prompt.parentEventId && ids.has(prompt.parentEventId)) push(subagents, prompt.parentEventId, prompt);
+      if (prompt.parentId) push(nestedPrompts, prompt.parentId, prompt);
+    }
+    /** Everything under a prompt, including its subagents. @type {(id: string) => any[]} */
+    const all = (id) => [...(events.get(id) ?? []), ...(nestedPrompts.get(id) ?? []).flatMap((prompt) => all(prompt.id))].sort((a, b) => a.ts - b.ts);
+    return { events, children, subagents, ids, all };
+  }
+
+  function render() {
+    if (!view) return;
+    const focused = document.activeElement instanceof HTMLElement ? document.activeElement.dataset.id : undefined;
+    const scroll = document.documentElement.scrollTop;
+    renderHeader();
+    const index = buildIndex();
+    const top = view.prompts.filter((/** @type {any} */ prompt) => !(prompt.parentEventId && index.ids.has(prompt.parentEventId)));
+    const loose = (index.events.get(null) ?? []).filter((event) => event.kind !== "session_cost" && !(event.parentId && index.ids.has(event.parentId)) && matches(event));
+    /** @type {Array<{ ts: number, node: any }>} */
+    const entries = top.map((/** @type {any} */ prompt) => ({ ts: prompt.ts, node: promptSection(prompt, index, prompt === top[top.length - 1]) }));
+    if (loose.length > 0) {
+      const gapsOnly = loose.every((event) => event.kind === "gap");
+      entries.push({
+        ts: loose[0].ts - 1,
+        node: el("section", { class: "prompt loose" }, !gapsOnly && el("p", { class: "muted" }, "Not linked to a recorded prompt"), el("ol", { class: "events" }, eventRows(loose, index))),
+      });
+    }
+    const nodes = entries.sort((a, b) => a.ts - b.ts).map((entry) => entry.node).filter(Boolean);
+    timeline.replaceChildren(...(nodes.length > 0 ? nodes : [el("p", { class: "muted" }, "Nothing of this kind was recorded in this run.")]));
+    document.documentElement.scrollTop = scroll;
+    if (focused) /** @type {HTMLElement | null} */ (document.querySelector(`[data-id="${CSS.escape(focused)}"]`))?.focus({ preventScroll: true });
+  }
+
+  window.addEventListener("message", ({ data }) => {
+    if (data.type === "run") {
+      view = data.view;
+      cwd = data.cwd;
+    } else if (data.type === "detail") {
+      details.set(data.id, data.payload);
+    }
+    render();
+  });
+  vscode.postMessage({ type: "ready" });
+})();

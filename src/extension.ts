@@ -1,0 +1,183 @@
+import { open } from "node:fs/promises";
+import { join } from "node:path";
+
+import * as vscode from "vscode";
+
+import { ClaudeCodeAdapter } from "./adapters/claudeCode.ts";
+import type { LogFile } from "./adapters/types.ts";
+import { compileRules } from "./core/classify.ts";
+import { HookError, installHook, isHookInstalled, uninstallHook } from "./core/hook.ts";
+import { Store } from "./core/store.ts";
+import { localHuman, Recorder, type Check } from "./recorder.ts";
+import { describeRun, RunsView } from "./ui/runs.ts";
+import { TimelinePanels } from "./ui/timeline.ts";
+
+let shutdown: (() => Promise<void>) | undefined;
+
+export async function activate(context: vscode.ExtensionContext) {
+  if (!context.storageUri || !vscode.workspace.workspaceFolders?.some((folder) => folder.uri.scheme === "file")) return undefined;
+  const log = vscode.window.createOutputChannel("Chikaima", { log: true });
+  const store = new Store(join(context.storageUri.fsPath, "history.db"));
+  const adapter = new ClaudeCodeAdapter();
+  const recorder = new Recorder(store, [adapter], log);
+  const runsView = new RunsView(store);
+  const panels = new TimelinePanels(store, context.extensionUri);
+  const status = vscode.window.createStatusBarItem("chikaima.status", vscode.StatusBarAlignment.Right, 90);
+  status.name = "Chikaima recording";
+  shutdown = async () => {
+    panels.dispose();
+    await recorder.stop();
+    store.close();
+  };
+
+  const refresh = () => {
+    const recording = store.isRecording();
+    void vscode.commands.executeCommand("setContext", "chikaima.recording", recording);
+    status.text = recording ? "$(record) Chikaima" : "$(debug-pause) Chikaima off";
+    status.tooltip = recording ? "Chikaima is recording agent runs in this project. Click to pause." : "Chikaima is not recording. Click to start.";
+    status.command = recording ? "chikaima.pauseRecording" : "chikaima.startRecording";
+    status.show();
+    runsView.refresh();
+  };
+
+  const start = async () => {
+    await recorder.start();
+    refresh();
+  };
+
+  const pickRun = async (run: { id: string } | undefined, placeHolder: string): Promise<string | undefined> => {
+    if (run?.id) return run.id;
+    const choice = await vscode.window.showQuickPick(
+      store.runs().map((entry) => ({ label: entry.title, description: describeRun(entry), id: entry.id })),
+      { placeHolder },
+    );
+    return choice?.id;
+  };
+
+  const pickRepository = async (): Promise<string | undefined> => {
+    const repositories = await recorder.repositories();
+    if (repositories.length === 0) void vscode.window.showInformationMessage("This folder is not a git repository yet, so there are no commits to link.");
+    return repositories.length > 1 ? vscode.window.showQuickPick(repositories, { placeHolder: "Choose a repository" }) : repositories[0];
+  };
+
+  const command = (name: string, run: (...args: never[]) => unknown) =>
+    vscode.commands.registerCommand(`chikaima.${name}`, async (...args) => {
+      try {
+        return await run(...(args as never[]));
+      } catch (error) {
+        log.error(error instanceof Error ? error : String(error));
+        void vscode.window.showErrorMessage(`Chikaima: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    });
+
+  context.subscriptions.push(
+    log,
+    status,
+    vscode.window.createTreeView("chikaima.runs", { treeDataProvider: runsView }),
+    recorder.onDidChange((runs) => {
+      runsView.refresh();
+      panels.update(runs);
+    }),
+    command("startRecording", start),
+    command("pauseRecording", async () => {
+      await recorder.pause();
+      refresh();
+    }),
+    command("openRun", async (run?: { id: string }) => {
+      const id = await pickRun(run, "Choose a run to open");
+      if (id) panels.open(id);
+    }),
+    command("deleteRun", async (run?: { id: string }) => {
+      const id = await pickRun(run, "Choose a run to delete");
+      const summary = id && store.runSummary(id);
+      if (!summary) return;
+      const answer = await vscode.window.showWarningMessage(
+        `Delete “${summary.title}”?`,
+        { modal: true, detail: "This permanently deletes the run and everything recorded with it. If the session continues, Chikaima will not record it again. The agent's own logs are not touched." },
+        "Delete",
+      );
+      if (answer !== "Delete") return;
+      panels.close(summary.id);
+      store.deleteRun(summary.id);
+      runsView.refresh();
+    }),
+    command("importSession", async () => {
+      const files = await adapter.discover(recorder.folders());
+      const main = files.filter((file) => !file.path.includes("subagents")).sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 100);
+      if (main.length === 0) return void vscode.window.showInformationMessage("No Claude Code sessions were found for this project.");
+      const choice = await vscode.window.showQuickPick(
+        Promise.all(main.map(async (file) => ({ label: await sessionTitle(adapter, file), description: new Date(file.mtimeMs).toLocaleString(), file }))),
+        { placeHolder: "Choose a past session to add to the history", matchOnDescription: true },
+      );
+      if (!choice) return;
+      const parser = await adapter.createParser(choice.file, { human: localHuman(), rules: compileRules([], []) });
+      await vscode.window.withProgress({ location: { viewId: "chikaima.runs" } }, () => recorder.importSession(choice.file.sessionKey, parser.run.id));
+      refresh();
+      panels.open(parser.run.id);
+    }),
+    command("runChecks", async (run?: { id: string }) => {
+      const id = await pickRun(run, "Choose the run to attach results to");
+      const folder = vscode.workspace.workspaceFolders?.find((entry) => entry.uri.scheme === "file");
+      if (!id || !folder) return;
+      const checks = vscode.workspace.getConfiguration("chikaima", folder.uri).get<Check[]>("checks", []);
+      if (checks.length === 0) {
+        const answer = await vscode.window.showInformationMessage("No checks are set up. Add the commands that test and build this project.", "Open Settings");
+        if (answer) await vscode.commands.executeCommand("workbench.action.openWorkspaceSettings", "chikaima.checks");
+        return;
+      }
+      await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Chikaima", cancellable: true }, (progress, token) =>
+        recorder.runChecks(id, checks, folder.uri.fsPath, token, (check) => progress.report({ message: `Running ${check.name}` })),
+      );
+    }),
+    command("installHook", async () => {
+      const root = await pickRepository();
+      if (!root) return;
+      if (await isHookInstalled(root)) return void vscode.window.showInformationMessage("The commit hook is already installed.");
+      const answer = await vscode.window.showInformationMessage(
+        "Add a commit hook to this repository?",
+        { modal: true, detail: `Commits made while an agent is working get a "Prompt-Id" line in their message, so they can be matched to the exact prompt. That line is visible to anyone who can see the commit. The hook is added to this copy only, in:\n${root}` },
+        "Install",
+      );
+      if (answer !== "Install") return;
+      await installHook(root).catch((error: unknown) => {
+        if (!(error instanceof HookError)) throw error;
+        void vscode.window.showWarningMessage(`${error.message} Commits will still be matched by their files and time.`);
+      });
+    }),
+    command("removeHook", async () => {
+      const root = await pickRepository();
+      if (root) await uninstallHook(root);
+    }),
+  );
+
+  refresh();
+  await vscode.commands.executeCommand("setContext", "chikaima.ready", true);
+  if (!store.hasEverRecorded() && !context.workspaceState.get("asked")) {
+    void vscode.window
+      .showInformationMessage("Record what AI agents do in this project? The history stays on this computer.", "Start Recording", "Not Now")
+      .then(async (answer) => {
+        if (answer) await context.workspaceState.update("asked", true);
+        if (answer === "Start Recording") await start();
+      });
+  }
+  return { store, recorder };
+}
+
+export async function deactivate(): Promise<void> {
+  await shutdown?.();
+}
+
+async function sessionTitle(adapter: ClaudeCodeAdapter, file: LogFile): Promise<string> {
+  const parser = await adapter.createParser(file, { human: localHuman(), rules: compileRules([], []) });
+  const handle = await open(file.path);
+  try {
+    // The first prompt is near the top, so there is no need to read the whole session.
+    const { buffer, bytesRead } = await handle.read(Buffer.alloc(512 * 1024), 0, 512 * 1024, 0);
+    for (const line of buffer.subarray(0, bytesRead).toString("utf8").split("\n")) {
+      for (const item of parser.push(line)) if (item.type === "prompt") return item.title;
+    }
+  } finally {
+    await handle.close();
+  }
+  return `Session ${file.sessionKey.slice(0, 8)}`;
+}
