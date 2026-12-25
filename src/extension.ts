@@ -4,9 +4,12 @@ import { join } from "node:path";
 
 import * as vscode from "vscode";
 
+import type { RunsChange } from "../api/chikaima.d.ts";
 import { ClaudeCodeAdapter } from "./adapters/claudeCode.ts";
 import { CodexAdapter } from "./adapters/codex.ts";
 import type { AgentAdapter, LogFile } from "./adapters/types.ts";
+import { createExports } from "./api.ts";
+import { Background } from "./core/background.ts";
 import { compileRules } from "./core/classify.ts";
 import { Comparer, type Check } from "./core/compare.ts";
 import { recentCommits, resolveCommit } from "./core/git.ts";
@@ -15,6 +18,7 @@ import { Store } from "./core/store.ts";
 import { localHuman, Recorder } from "./recorder.ts";
 import { ComparePanels } from "./ui/compare.ts";
 import { ComparisonsView } from "./ui/comparisons.ts";
+import { LimitKeeper } from "./ui/limits.ts";
 import { FileHistoryPanels } from "./ui/fileHistory.ts";
 import { describeRun, RunsView } from "./ui/runs.ts";
 import { SearchPanel } from "./ui/search.ts";
@@ -25,9 +29,13 @@ import { TimelinePanels } from "./ui/timeline.ts";
 let shutdown: (() => Promise<void>) | undefined;
 
 export async function activate(context: vscode.ExtensionContext) {
-  if (!context.storageUri || !vscode.workspace.workspaceFolders?.some((folder) => folder.uri.scheme === "file")) return undefined;
+  const runsChanged = new vscode.EventEmitter<RunsChange>();
+  context.subscriptions.push(runsChanged);
+  if (!context.storageUri || !vscode.workspace.workspaceFolders?.some((folder) => folder.uri.scheme === "file")) return createExports(null, runsChanged.event);
   const log = vscode.window.createOutputChannel("Chikaima", { log: true });
-  const store = new Store(join(context.storageUri.fsPath, "history.db"));
+  const database = join(context.storageUri.fsPath, "history.db");
+  const store = new Store(database);
+  const background = new Background(context.asAbsolutePath("dist/worker.cjs"), database);
   const adapters: AgentAdapter[] = [new ClaudeCodeAdapter(), new CodexAdapter()];
   const recorder: Recorder = new Recorder(store, adapters, log, () => comparer.folders());
   const comparer: Comparer = new Comparer(store, process.env.CHIKAIMA_WORKTREES ?? join(homedir(), ".chikaima", "worktrees"), () => recorder.readHistory(), () => {
@@ -37,17 +45,32 @@ export async function activate(context: vscode.ExtensionContext) {
   const comparisonsView: ComparisonsView = new ComparisonsView(() => store.comparisons((id) => comparer.isRunning(id)));
   const comparisons: ComparePanels = new ComparePanels(store, comparer, context.extensionUri, () => pickRepository(), localHuman);
   const runsView = new RunsView(store);
-  const panels = new TimelinePanels(store, context.extensionUri, () => search.refresh());
-  const sharing = new Sharing(store, () => recorder.repositories(), (context.extension.packageJSON as { version: string }).version);
+  const panels = new TimelinePanels(store, context.extensionUri, () => {
+    search.refresh();
+    runsChanged.fire({ runIds: null });
+  });
+  const sharing = new Sharing(background, recorder, (context.extension.packageJSON as { version: string }).version);
   const openRun = (runId: string, id: string) => panels.open(runId, id);
   const search: SearchPanel = new SearchPanel(store, context.extensionUri, openRun);
   const files = new FileHistoryPanels(store, context.extensionUri, () => recorder.repositories(), openRun);
   const status = vscode.window.createStatusBarItem("chikaima.status", vscode.StatusBarAlignment.Right, 90);
   status.name = "Chikaima recording";
+  const removed = (runIds: string[]) => {
+    for (const id of runIds) panels.close(id);
+    runsView.refresh();
+    comparisonsView.refresh();
+    comparisons.refresh();
+    search.refresh();
+    files.refresh();
+    runsChanged.fire({ runIds });
+  };
+  const limits = new LimitKeeper(store, comparer, background, context.workspaceState, removed, (error) => log.error(String(error)));
   shutdown = async () => {
+    limits.dispose();
     for (const pages of [panels, search, files, comparisons]) pages.dispose();
     await comparer.stopAll();
     await recorder.stop();
+    await background.close();
     store.close();
   };
 
@@ -100,6 +123,7 @@ export async function activate(context: vscode.ExtensionContext) {
       panels.update(runs);
       files.refresh();
       comparisons.refresh();
+      runsChanged.fire({ runIds: [...runs] });
     }),
     command("startRecording", start),
     command("pauseRecording", async () => {
@@ -125,12 +149,11 @@ export async function activate(context: vscode.ExtensionContext) {
       if (comparison) {
         comparisons.close(comparison);
         await comparer.remove(comparison);
-        comparisonsView.refresh();
       }
-      store.deleteRun(summary.id);
-      runsView.refresh();
-      search.refresh();
-      files.refresh();
+      // It disappears now. Wiping it from the disk continues in the background.
+      store.beginRemoval(summary.id);
+      removed([summary.id]);
+      await background.run("remove");
     }),
     command("search", () => search.open()),
     command("fileHistory", async (uri?: vscode.Uri) => {
@@ -161,7 +184,12 @@ export async function activate(context: vscode.ExtensionContext) {
       );
       if (!choice) return;
       const parser = await choice.adapter.createParser(choice.file, { human: localHuman(), rules: compileRules([], []) });
-      await vscode.window.withProgress({ location: { viewId: "chikaima.runs" } }, () => recorder.importSession(choice.file.sessionKey, parser.run.id));
+      await vscode.window.withProgress({ location: { viewId: "chikaima.runs" } }, async () => {
+        // A deletion that is still going on would remove what this adds.
+        await background.run("remove");
+        await recorder.importSession(choice.file.sessionKey, parser.run.id);
+      });
+      panels.reload([parser.run.id]);
       refresh();
       panels.open(parser.run.id);
     }),
@@ -179,7 +207,8 @@ export async function activate(context: vscode.ExtensionContext) {
       if (!result) return;
       const changed = [...result.added, ...result.updated, ...result.reviewed];
       refresh();
-      panels.update(new Set(changed));
+      panels.reload(changed);
+      runsChanged.fire({ runIds: changed });
       search.refresh();
       files.refresh();
       void vscode.window.showInformationMessage(describeImport(result));
@@ -242,6 +271,7 @@ export async function activate(context: vscode.ExtensionContext) {
   );
 
   refresh();
+  if (store.removals().length > 0) void background.run("remove").catch((error: unknown) => log.error(String(error)));
   void comparer.recover().then(() => comparisonsView.refresh(), (error: unknown) => log.error(String(error)));
   await vscode.commands.executeCommand("setContext", "chikaima.ready", true);
   if (!store.hasEverRecorded() && !context.workspaceState.get("asked")) {
@@ -252,7 +282,9 @@ export async function activate(context: vscode.ExtensionContext) {
         if (answer === "Start Recording") await start();
       });
   }
-  return { store, recorder, comparer, comparisons, sharing };
+  const exports = createExports({ store, fileHistory: (path) => files.entries(path) }, runsChanged.event);
+  // The editor tests look inside. Everyone else gets only the public API.
+  return context.extensionMode === vscode.ExtensionMode.Test ? { ...exports, store, recorder, comparer, comparisons, sharing, limits, background } : exports;
 }
 
 async function resolveAny(repositories: string[], name: string): Promise<string | null> {

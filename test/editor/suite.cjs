@@ -29,7 +29,10 @@ async function until(what, check, ms = 10_000) {
 
 exports.run = async () => {
   const extension = vscode.extensions.getExtension("chikaima.chikaima");
-  const { store, comparer, comparisons, sharing } = await extension.activate();
+  const { store, comparer, comparisons, sharing, limits, background, getAPI } = await extension.activate();
+  const api = getAPI(1);
+  let told = 0;
+  api.onDidChangeRuns(() => told++);
   assert.equal(store.isRecording(), false, "recording must wait for consent");
   await vscode.commands.executeCommand("chikaima.startRecording");
   assert.equal(store.isRecording(), true);
@@ -130,7 +133,50 @@ exports.run = async () => {
   assert.ok(store.fileHistory([file], null).some((entry) => entry.runId === "run_from_bea"), "shared changes appear in file history");
   await vscode.commands.executeCommand("chikaima.openRun", { id: "run_from_bea" });
   step("runs are exported and opened from a file");
+  assert.equal((await api.runs()).find((entry) => entry.id === "run_from_bea").sharedBy, "bea");
+  assert.ok((await api.fileHistory(file)).length > 1);
+  assert.ok(told > 0);
+  step("other extensions can read the history");
+
+  // A run long enough to freeze the editor, if anything handled it in one go.
+  const size = Number(process.env.CHIKAIMA_LONG_RUN ?? 6000);
+  const agent = { type: "agent", name: "Claude Code", model: "m", provider: null };
+  const old = Date.now() - 400 * 86_400_000;
+  const long = { id: "run_long", adapter: "claude-code", sessionKey: "long", cwd: project, branch: null, agentVersion: null };
+  for (let done = 0; done < size; done += 1000) {
+    const prompt = `pr_long${Math.floor(done / 3000)}`;
+    store.transaction(() => store.append(long, [
+      { type: "prompt", id: prompt, ts: old + done, ord: 0, parentEventId: null, actor: { ...agent, type: "human", name: "ada" }, title: `Long prompt ${prompt}`, text: "x" },
+      ...Array.from({ length: 1000 }, (_, index) => ({ type: "event", id: `ev_long${done + index}`, ts: old + done + index, ord: index, kind: index % 2 ? "file_change" : "response", promptId: prompt, parentEventId: null, actor: agent, source: "reported",
+        summary: `Step ${done + index}`, payload: index % 2 ? { path: path.join(project, `f${index}.ts`), operation: "modify", additions: 1, deletions: 0, diff: "+some code here\n".repeat(60) } : { text: "words ".repeat(200) } })),
+    ]));
+    await new Promise((next) => setImmediate(next));
+  }
+  const slowest = async (name, work) => {
+    let worst = 0, last = performance.now();
+    const timer = setInterval(() => { const now = performance.now(); worst = Math.max(worst, now - last); last = now; }, 5);
+    await work();
+    clearInterval(timer);
+    const pause = Math.round(Math.max(worst, performance.now() - last));
+    if (process.env.CHIKAIMA_LONG_RUN) step(`longest pause: ${name} ${pause} ms`);
+    assert.ok(pause < 1000, `${name} froze the editor for ${pause} ms`);
+  };
+  await slowest("opening", async () => { await vscode.commands.executeCommand("chikaima.openRun", { id: "run_long" }); await new Promise((next) => setTimeout(next, 1500 + size / 20)); });
+  await slowest("exporting", () => sharing.write(["run_long"], { format: "chikaima", detail: "full" }, target));
   if (process.env.CHIKAIMA_PAUSE_MS) await new Promise((done) => setTimeout(done, Number(process.env.CHIKAIMA_PAUSE_MS)));
+
+  const settings = vscode.workspace.getConfiguration("chikaima.limits");
+  const count = store.runs().length;
+  assert.equal(await limits.sweep(() => assert.fail("nothing to ask")), 0);
+  await settings.update("maxAgeDays", 90, vscode.ConfigurationTarget.Workspace);
+  let question = "";
+  assert.equal(await limits.sweep(async (text) => { question = text; return false; }), 0);
+  assert.match(question, /delete 1 run,/);
+  assert.equal(store.runs().length, count, "nothing is deleted without agreement");
+  await slowest("deleting", async () => assert.equal(await limits.sweep(async () => true), 1));
+  assert.equal(store.runs().length, count - 1);
+  assert.deepEqual(store.removals(), []);
+  step("limits delete old runs only after asking");
 
   await vscode.commands.executeCommand("chikaima.pauseRecording");
   line({ type: "user", promptSource: "sdk", message: { role: "user", content: [{ type: "text", text: "While paused" }] } });

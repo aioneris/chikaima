@@ -127,7 +127,7 @@ test("history recorded by version 0.1 becomes searchable", async (t) => {
   const db = new DatabaseSync(database);
   db.exec(`DROP TRIGGER prompts_index; DROP TRIGGER prompts_unindex; DROP TRIGGER events_index; DROP TRIGGER events_unindex;
     DROP TABLE prompts_search; DROP TABLE events_search; DROP INDEX events_kind; DROP INDEX events_parent;
-    DROP TABLE shared_runs; DROP TABLE comparison_events; DROP TABLE comparison_entries; DROP TABLE comparisons; PRAGMA user_version = 1`);
+    DROP TABLE shared_runs; DROP TABLE removing; ALTER TABLE deleted_runs DROP COLUMN until_ts; DROP TABLE comparison_events; DROP TABLE comparison_entries; DROP TABLE comparisons; PRAGMA user_version = 1`);
   db.close();
   const upgraded = new Store(database);
   t.after(() => upgraded.close());

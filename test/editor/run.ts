@@ -42,7 +42,7 @@ try {
   let output = "";
   child.stdout.on("data", (data) => (output += data));
   child.stderr.on("data", (data) => (output += data));
-  const timer = setTimeout(() => child.kill(), 50_000);
+  const timer = setTimeout(() => child.kill(), Number(process.env.CHIKAIMA_TIMEOUT_MS ?? 50_000));
   code = await new Promise((done) => child.on("close", (status) => done(status ?? 1)));
   clearTimeout(timer);
   console.log(output.split("\n").filter((line) => /^(\[suite\]|\w*Error\b|\s+at .*suite\.cjs|[+-] )/.test(line)).join("\n"));
