@@ -1,4 +1,5 @@
 import { isAbsolute, join } from "node:path";
+import { setImmediate as yieldToEditor } from "node:timers/promises";
 
 import * as vscode from "vscode";
 
@@ -18,9 +19,21 @@ type Message =
   | { type: "review"; target: string; decision: Decision }
   | { type: "comparison"; id: string };
 
+const PAGE = 2_000;
+
+/** How far a page has been filled. */
+interface Stream {
+  last: number;
+  /** How long the summary took to read, in milliseconds. */
+  cost: number;
+  busy: boolean;
+  again: boolean;
+}
+
 export class TimelinePanels implements vscode.Disposable {
   private readonly panels = new Map<string, vscode.WebviewPanel>();
   private readonly pending = new Map<string, NodeJS.Timeout>();
+  private readonly streams = new Map<string, Stream>();
   private readonly store: Store;
   private readonly extensionUri: vscode.Uri;
   private readonly reviewed: () => void;
@@ -48,6 +61,7 @@ export class TimelinePanels implements vscode.Disposable {
     this.panels.set(runId, panel);
     panel.onDidDispose(() => {
       this.panels.delete(runId);
+      this.streams.delete(runId);
       clearTimeout(this.pending.get(runId));
       this.pending.delete(runId);
     });
@@ -57,14 +71,23 @@ export class TimelinePanels implements vscode.Disposable {
     });
   }
 
-  /** Redraws open panels, at most about twice a second during busy runs. */
+  /** Brings open panels up to date, at most about twice a second, and less often if a run is so long that this takes time. */
   update(runIds: Set<string>): void {
     for (const runId of runIds) {
       if (!this.panels.has(runId) || this.pending.has(runId)) continue;
       this.pending.set(runId, setTimeout(() => {
         this.pending.delete(runId);
         this.send(runId);
-      }, 500));
+      }, Math.max(500, 10 * (this.streams.get(runId)?.cost ?? 0))));
+    }
+  }
+
+  /** Sends whole runs again, after something other than new activity changed them. */
+  reload(runIds: Iterable<string>): void {
+    for (const runId of runIds) {
+      if (!this.panels.has(runId)) continue;
+      this.streams.delete(runId);
+      this.send(runId);
     }
   }
 
@@ -73,14 +96,43 @@ export class TimelinePanels implements vscode.Disposable {
   }
 
   private send(runId: string): void {
-    const view = this.store.runView(runId);
-    if (view) void this.panels.get(runId)?.webview.postMessage({ type: "run", view, comparisonId: this.store.comparisonOfRun(runId), cwd: this.store.runInfo(runId)?.cwd ?? null, me: localHuman().name });
+    const stream = this.streams.get(runId) ?? { last: 0, cost: 0, busy: false, again: false };
+    this.streams.set(runId, stream);
+    if (stream.busy) {
+      stream.again = true;
+      return;
+    }
+    stream.busy = true;
+    void this.stream(runId, stream).catch((error: unknown) => vscode.window.showErrorMessage(`Chikaima: ${error instanceof Error ? error.message : String(error)}`)).finally(() => {
+      stream.busy = false;
+      if (stream.again && this.streams.get(runId) === stream) {
+        stream.again = false;
+        this.send(runId);
+      }
+    });
+  }
+
+  /** Sends the summary, then the events the page does not have yet, in pages so that the editor stays responsive. */
+  private async stream(runId: string, stream: Stream): Promise<void> {
+    const started = performance.now();
+    const head = this.store.runHead(runId);
+    if (!head) return;
+    const cost = performance.now() - started;
+    const current = () => (this.streams.get(runId) === stream ? this.panels.get(runId)?.webview : undefined);
+    void current()?.postMessage({ type: "run", head, fresh: stream.last === 0, comparisonId: this.store.comparisonOfRun(runId), cwd: this.store.runInfo(runId)?.cwd ?? null, me: localHuman().name });
+    for (let more = true; more && current(); ) {
+      const page = this.store.runEvents(runId, stream.last, PAGE);
+      ({ last: stream.last, more } = page);
+      void current()?.postMessage({ type: "events", events: page.events, done: !more });
+      if (more) await yieldToEditor();
+    }
+    stream.cost = cost;
   }
 
   private receive(runId: string, panel: vscode.WebviewPanel, message: Message): void {
     switch (message.type) {
       case "ready":
-        return this.send(runId);
+        return this.reload([runId]);
       case "detail": {
         const payload = message.of === "prompt" ? { text: this.store.promptText(runId, message.id) } : this.store.eventPayload(runId, message.id);
         void panel.webview.postMessage({ type: "detail", id: message.id, payload });

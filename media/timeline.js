@@ -7,6 +7,10 @@
   /** @type {any} */ let view = null;
   /** @type {string | null} */ let cwd = null;
   let me = "";
+  /** Entries that arrived but are not shown yet, because more are coming. @type {any[]} */ let arriving = [];
+  let loading = true;
+  /** Asked for before it arrived. @type {string | null} */ let wanted = null;
+  /** How many of the newest entries of a long prompt to draw. @type {Map<string | null, number>} */ const drawn = new Map();
   /** @type {Set<string>} */ const open = new Set();
   /** @type {Set<string>} */ const closed = new Set();
   /** @type {Map<string, any>} */ const details = new Map();
@@ -29,6 +33,8 @@
   };
 
 
+  /** @param {any} a @param {any} b */
+  const before = (a, b) => a.ts < b.ts || (a.ts === b.ts && a.ord < b.ord);
   /** @param {string} path */
   const shortPath = (path) => (cwd && (path.startsWith(cwd + "/") || path.startsWith(cwd + "\\")) ? path.slice(cwd.length + 1) : path);
   /** One label for several values. @param {string[]} sources */
@@ -194,7 +200,7 @@
       if (payload.body) parts.push(block(payload.body));
       parts.push(el("ul", { class: "files" }, (facts.files ?? []).map((/** @type {any} */ file) => el("li", {}, el("span", {}, file.path), diffStat(file.additions, file.deletions)))));
     }
-    if (kind === "gap") parts.push(el("p", { class: "muted" }, `Recording was off from ${new Date(facts.from).toLocaleString()} to ${new Date(facts.to).toLocaleString()}. Import this session to fill the gap.`));
+    if (kind === "gap") parts.push(el("p", { class: "muted" }, facts.reason === "limit" ? `Activity up to ${new Date(facts.to).toLocaleString()} was deleted, because it passed the limit in your settings. Import this session to get it back, if the agent still has it.` : `Recording was off from ${new Date(facts.from).toLocaleString()} to ${new Date(facts.to).toLocaleString()}. Import this session to fill the gap.`));
     if (kind === "test_result" && facts.ok === null) parts.push(el("p", { class: "muted" }, "The command's exit status does not show whether this check passed."));
     if (facts.scope) parts.push(el("p", { class: "muted" }, `Scope: ${facts.scope}`));
     return parts.length > 0 ? parts : el("p", { class: "muted" }, "Nothing more was recorded.");
@@ -252,10 +258,24 @@
       isOpen && rows.length === 0 && el("p", { class: "muted" }, "No activity recorded for this prompt yet."));
   }
 
+  /** @param {string | null} key */
+  const limitFor = (key) => drawn.get(key) ?? (filter === "all" ? 300 : 100);
+
   /** A tool call, its result and its effects read as one step, so results sit under the call that caused them.
    * @param {any[]} events @param {any} index @param {any[]} [prompts] Subagents known by their parent prompt only, placed by time. @returns {any[]} */
   function eventRows(events, index, prompts = []) {
     /** @type {any[]} */ const out = [];
+    // Drawing tens of thousands of rows would freeze the page, so start with the newest.
+    const key = events[0]?.promptId ?? null;
+    const limit = limitFor(key);
+    const shown = filter === "all" ? events : events.filter((event) => matches(event) || index.subagents.has(event.id));
+    const hidden = Math.max(0, shown.length - limit);
+    if (hidden > 0) {
+      out.push(el("li", {}, el("button", { class: "link earlier", "data-id": `earlier:${key}`, onclick: () => { drawn.set(key, limit + 1000); render(); } }, `Show earlier activity (${hidden} more)`)));
+      // A result must not appear without the call that caused it.
+      events = shown.slice(hidden).filter((event) => !(event.parentId && index.ids.has(event.parentId)) || filter !== "all");
+      prompts = prompts.filter((prompt) => prompt.ts >= shown[hidden].ts);
+    } else events = shown;
     const waiting = [...prompts];
     const place = (/** @type {number} */ until) => {
       while (waiting.length > 0 && waiting[0].ts <= until) {
@@ -336,7 +356,7 @@
 
   /** Opens whatever contains an entry, then scrolls to it. @param {string} id */
   function reveal(id) {
-    if (!view) return;
+    if (!view || loading) { wanted = id; return; }
     filter = "all";
     const events = new Map(view.events.map((/** @type {any} */ event) => [event.id, event]));
     const prompts = new Map(view.prompts.map((/** @type {any} */ prompt) => [prompt.id, prompt]));
@@ -350,6 +370,9 @@
       closed.delete(prompt.id);
     }
     if (target) {
+      const siblings = view.events.filter((/** @type {any} */ event) => event.promptId === target.promptId);
+      const needed = siblings.length - siblings.indexOf(target) + 50;
+      if (needed > limitFor(target.promptId)) drawn.set(target.promptId, needed);
       open.add(target.id);
       const wanted = [target, ...view.events.filter((/** @type {any} */ event) => event.parentId === target.id && event.kind === "tool_result")];
       for (const event of wanted) if (!details.has(event.id)) vscode.postMessage({ type: "detail", id: event.id, of: "event" });
@@ -362,9 +385,25 @@
 
   window.addEventListener("message", ({ data }) => {
     if (data.type === "run") {
-      view = { ...data.view, comparisonId: data.comparisonId };
+      if (data.fresh) { arriving = []; loading = true; }
+      view = { ...data.head, events: data.fresh ? [] : view?.events ?? [], comparisonId: data.comparisonId };
       cwd = data.cwd;
       me = data.me;
+      // The entries follow at once. Drawing now would only flash.
+      return;
+    } else if (data.type === "events") {
+      arriving.push(...data.events);
+      if (!data.done || !view) return;
+      loading = false;
+      const late = arriving.length > 0 && view.events.length > 0 && before(arriving[0], view.events[view.events.length - 1]);
+      view.events = view.events.concat(arriving);
+      if (late || arriving.some((event, at) => at > 0 && before(event, arriving[at - 1]))) view.events.sort((/** @type {any} */ a, /** @type {any} */ b) => a.ts - b.ts || a.ord - b.ord);
+      arriving = [];
+      if (wanted) {
+        const id = wanted;
+        wanted = null;
+        return reveal(id);
+      }
     } else if (data.type === "detail") {
       details.set(data.id, data.payload);
     } else if (data.type === "reveal") {
