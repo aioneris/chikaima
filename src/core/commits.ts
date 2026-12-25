@@ -69,7 +69,7 @@ export class CommitLinker {
               type: "event", id: eventId, ts, ord: Number.MAX_SAFE_INTEGER, kind: "commit", promptId, parentEventId: null,
               // Git names the author, who is not necessarily whoever ran the command.
               actor, source: "reported", summary: commit.subject,
-              payload: { sha, body: commit.body, author: commit.author, files: commit.files, method: match.method, linkSource: match.source },
+              payload: { sha, root, body: commit.body, author: commit.author, files: commit.files, method: match.method, linkSource: match.source },
             },
           ]);
           this.store.linkCommit({ sha, runId, promptId, eventId, method: match.method, source: match.source });

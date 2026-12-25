@@ -71,6 +71,19 @@ export async function readCommit(root: string, sha: string): Promise<Commit | nu
   };
 }
 
+export async function recentCommits(root: string, limit: number): Promise<Array<Pick<Commit, "sha" | "ts" | "author" | "subject">>> {
+  const out = await git(root, ["log", "-n", String(limit), "--format=%H%x00%ct%x00%an%x00%s"]).catch(() => ""); // Fails before the first commit.
+  return out.split("\n").filter(Boolean).map((line) => {
+    const [sha, seconds, author, subject] = line.split("\0");
+    return { sha: sha!, ts: Number(seconds) * 1000, author: author!, subject: subject! };
+  });
+}
+
+/** The full SHA for anything git understands as a commit: a short SHA, a tag, HEAD~2. */
+export function resolveCommit(root: string, name: string): Promise<string | null> {
+  return git(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${name}^{commit}`]).then((out) => out.trim() || null, () => null);
+}
+
 export async function trackedPaths(root: string, paths: string[]): Promise<Set<string>> {
   if (paths.length === 0) return new Set();
   const out = await git(root, ["--literal-pathspecs", "ls-files", "-z", "--", ...paths]).catch(() => "");

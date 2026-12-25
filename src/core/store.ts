@@ -4,11 +4,25 @@ import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlit
 
 import { stableId } from "./ids.ts";
 import { cleanText, cleanValue } from "./redact.ts";
+import { excerpt, likeText, matchExpression, searchTerms, type CommitPrompt, type FileHistoryEntry, type SearchHit, type SearchQuery, type SearchResults } from "./search.ts";
 import type { Actor, EventItem, EventKind, LinkMethod, PromptItem, RecordItem, RunInfo, Source, UsageItem } from "./types.ts";
 
 const TEXT_LIMIT = 20_000;
 const DIFF_LIMIT = 200_000;
 const PROMPT_LIMIT = 200_000;
+
+/** What search covers for an event. The delete trigger must produce exactly the text that was indexed. */
+const indexed = (row: string) =>
+  [
+    `${row}.summary`,
+    // An inferred check repeats the text of the command it came from.
+    `CASE WHEN ${row}.kind = 'test_result' AND ${row}.source = 'inferred' THEN '' ELSE COALESCE(json_extract(${row}.payload, '$.command'), '') END`,
+    ...["text", "message", "output", "diff", "body", "sha"].map((field) => `COALESCE(json_extract(${row}.payload, '$.${field}'), '')`),
+    // Values only: field names such as "additions" would match in every entry.
+    ...["input", "files"].map((field) => `COALESCE((SELECT group_concat(atom, ' ') FROM json_tree(${row}.payload, '$.${field}') WHERE type = 'text'), '')`),
+  ].join(" || ' ' || ");
+const UNINDEXED = "('gap', 'session_cost')";
+const RUN_TITLE = "COALESCE((SELECT title FROM prompts t WHERE t.run_id = r.id AND t.parent_event_id IS NULL ORDER BY t.ts, t.ord LIMIT 1), '(prompt not recorded)')";
 
 /**
  * Applied in order, tracked by SQLite's user_version. Released entries must never change; add new ones.
@@ -81,6 +95,30 @@ const MIGRATIONS = [
   CREATE TABLE deleted_runs (run_id TEXT PRIMARY KEY) STRICT;
   CREATE TABLE sources (path TEXT PRIMARY KEY, session_key TEXT NOT NULL, size INTEGER NOT NULL) STRICT;
   `,
+  // The search index holds words only, not a second copy of the text. It is keyed by rowid, so never VACUUM
+  // this database without rebuilding it. secure-delete removes a deleted run's words from the file at once.
+  `
+  CREATE VIRTUAL TABLE prompts_search USING fts5(text, content='');
+  CREATE VIRTUAL TABLE events_search USING fts5(text, content='');
+  INSERT INTO prompts_search(prompts_search, rank) VALUES ('secure-delete', 1);
+  INSERT INTO events_search(events_search, rank) VALUES ('secure-delete', 1);
+  CREATE TRIGGER prompts_index AFTER INSERT ON prompts BEGIN
+    INSERT INTO prompts_search(rowid, text) VALUES (NEW.rowid, NEW.text);
+  END;
+  CREATE TRIGGER prompts_unindex AFTER DELETE ON prompts BEGIN
+    INSERT INTO prompts_search(prompts_search, rowid, text) VALUES ('delete', OLD.rowid, OLD.text);
+  END;
+  CREATE TRIGGER events_index AFTER INSERT ON events WHEN NEW.kind NOT IN ${UNINDEXED} BEGIN
+    INSERT INTO events_search(rowid, text) VALUES (NEW.rowid, ${indexed("NEW")});
+  END;
+  CREATE TRIGGER events_unindex AFTER DELETE ON events WHEN OLD.kind NOT IN ${UNINDEXED} BEGIN
+    INSERT INTO events_search(events_search, rowid, text) VALUES ('delete', OLD.rowid, ${indexed("OLD")});
+  END;
+  INSERT INTO prompts_search(rowid, text) SELECT rowid, text FROM prompts;
+  INSERT INTO events_search(rowid, text) SELECT e.rowid, ${indexed("e")} FROM events e WHERE e.kind NOT IN ${UNINDEXED};
+  CREATE INDEX events_kind ON events(kind, ts);
+  CREATE INDEX events_parent ON events(parent_id) WHERE parent_id IS NOT NULL;
+  `,
 ];
 
 export interface Tokens {
@@ -145,6 +183,7 @@ export interface Interval {
 }
 
 type Row = Record<string, SQLInputValue>;
+type Condition = [sql: string, ...values: SQLInputValue[]];
 
 export class Store {
   private readonly db: DatabaseSync;
@@ -426,6 +465,133 @@ export class Store {
     return row ? (JSON.parse(String(row.payload)) as Record<string, unknown>) : null;
   }
 
+  // --- Search, file history and commit lookup ---
+
+  /**
+   * Newest matches first. Words are looked for in every entry; a file or commit then narrows that to the prompts
+   * behind it. Without words, a file or commit lists the changes themselves, and other filters list prompts.
+   */
+  search(query: SearchQuery, limit = 200): SearchResults {
+    const text = query.text?.trim() ?? "";
+    const terms = searchTerms(text);
+    if (text && terms.length === 0) return { hits: [], more: false };
+    const match = matchExpression(terms);
+    const file = query.file?.trim() ? `%${likeText(query.file.trim())}%` : null;
+    const commit = query.commit?.trim() ? `${likeText(query.commit.trim())}%` : null;
+    const searching = terms.length > 0;
+
+    const touches = (event: string) => `(
+      (${event}.kind IN ('file_change', 'human_edit') AND replace(${event}.path, COALESCE(r.cwd, '') || '/', '') LIKE ? ESCAPE '\\')
+      OR (${event}.kind = 'commit' AND EXISTS (SELECT 1 FROM json_each(${event}.payload, '$.files') f WHERE json_extract(f.value, '$.path') LIKE ? ESCAPE '\\')))`;
+    const usedModel = (prompt: string) => `EXISTS (SELECT 1 FROM usage u WHERE u.prompt_id = ${prompt} AND u.model = ?)`;
+    const linked = (prompt: string) => `${prompt} IN (SELECT prompt_id FROM commit_links WHERE sha LIKE ? ESCAPE '\\')`;
+    const dates = (entry: string): Condition[] => [
+      ...(query.from !== undefined ? [[`${entry}.ts >= ?`, query.from] as Condition] : []),
+      ...(query.to !== undefined ? [[`${entry}.ts < ?`, query.to] as Condition] : []),
+    ];
+
+    const rows: Row[] = [];
+    if (searching || (!file && !commit)) {
+      const where: Condition[] = dates("p");
+      if (searching) where.push(["p.rowid IN (SELECT rowid FROM prompts_search WHERE prompts_search MATCH ?)", match]);
+      if (file) where.push([`EXISTS (SELECT 1 FROM events x WHERE x.prompt_id = p.id AND ${touches("x")})`, file, file]);
+      if (commit) where.push([linked("p.id"), commit]);
+      if (query.model) where.push([usedModel("p.id"), query.model]);
+      if (query.actor && searching) where.push(["a.name = ?", query.actor]);
+      else if (query.actor) where.push(["(a.name = ? OR EXISTS (SELECT 1 FROM events x JOIN actors y ON y.id = x.actor_id WHERE x.prompt_id = p.id AND y.name = ?))", query.actor, query.actor]);
+      rows.push(...this.select(
+        `SELECT p.id, 'prompt' AS kind, p.run_id, ${RUN_TITLE} AS run_title, p.title AS prompt_title, p.ts, p.ord, NULL AS source, a.name AS actor, a.model, p.title AS summary, ${searching ? "p.text" : "NULL"} AS body, NULL AS path, r.cwd
+         FROM prompts p JOIN runs r ON r.id = p.run_id JOIN actors a ON a.id = p.actor_id`, where, "p", limit + 1));
+    }
+    if (searching || file || commit) {
+      const where: Condition[] = [
+        [`e.kind NOT IN ${UNINDEXED}`],
+        // A finished shell command repeats the call that ran it.
+        ["NOT (e.kind = 'tool_call' AND EXISTS (SELECT 1 FROM events c WHERE c.parent_id = e.id AND c.kind = 'command'))"],
+        ...dates("e"),
+      ];
+      if (searching) where.push(["e.rowid IN (SELECT rowid FROM events_search WHERE events_search MATCH ?)", match]);
+      if (file && searching) where.push([`EXISTS (SELECT 1 FROM events x WHERE x.prompt_id = e.prompt_id AND ${touches("x")})`, file, file]);
+      else if (file) where.push([touches("e"), file, file]);
+      if (commit && searching) where.push([linked("e.prompt_id"), commit]);
+      else if (commit) where.push(["e.id IN (SELECT event_id FROM commit_links WHERE sha LIKE ? ESCAPE '\\')", commit]);
+      if (query.actor) where.push(["a.name = ?", query.actor]);
+      if (query.model) where.push([`(a.model = ? OR (e.kind = 'commit' AND ${usedModel("e.prompt_id")}))`, query.model, query.model]);
+      rows.push(...this.select(
+        `SELECT e.id, e.kind, e.run_id, ${RUN_TITLE} AS run_title, p.title AS prompt_title, e.ts, e.ord, e.source, a.name AS actor, a.model, e.summary, ${searching ? "e.payload" : "NULL"} AS body, e.path, r.cwd
+         FROM events e JOIN runs r ON r.id = e.run_id JOIN actors a ON a.id = e.actor_id LEFT JOIN prompts p ON p.id = e.prompt_id`, where, "e", limit + 1));
+    }
+    rows.sort((a, b) => Number(b.ts) - Number(a.ts) || Number(b.ord) - Number(a.ord));
+    return {
+      more: rows.length > limit,
+      hits: rows.slice(0, limit).map((row): SearchHit => ({
+        id: String(row.id),
+        kind: row.kind as SearchHit["kind"],
+        runId: String(row.run_id),
+        runTitle: String(row.run_title),
+        promptTitle: row.prompt_title as string | null,
+        ts: Number(row.ts),
+        source: row.source as Source | null,
+        actor: String(row.actor),
+        model: row.model as string | null,
+        excerpt: excerpt(searchable(row), terms),
+      })),
+    };
+  }
+
+  private select(from: string, where: Condition[], entry: string, limit: number): Row[] {
+    const conditions = where.length > 0 ? `WHERE ${where.map(([condition]) => condition).join(" AND ")}` : "";
+    return this.all(`${from} ${conditions} ORDER BY ${entry}.ts DESC, ${entry}.ord DESC LIMIT ?`, ...where.flatMap(([, ...values]) => values), limit);
+  }
+
+  /** Names to offer as search filters. */
+  searchChoices(): { actors: string[]; models: string[] } {
+    return {
+      actors: this.all("SELECT DISTINCT a.name FROM actors a WHERE EXISTS (SELECT 1 FROM events WHERE actor_id = a.id) OR EXISTS (SELECT 1 FROM prompts WHERE actor_id = a.id) ORDER BY a.type DESC, a.name").map((row) => String(row.name)),
+      models: this.all("SELECT DISTINCT model FROM usage WHERE model IS NOT NULL ORDER BY model").map((row) => String(row.model)),
+    };
+  }
+
+  /** Every recorded change to a file, newest first, with the commit each one went into when that is known. */
+  fileHistory(paths: string[], repository: { root: string; path: string } | null): FileHistoryEntry[] {
+    const columns = `SELECT e.id, e.kind, e.run_id, e.prompt_id, ${RUN_TITLE} AS run_title, p.title AS prompt_title, e.ts, e.source, e.summary, e.payload, a.name AS actor, a.type AS actor_type, a.model
+      FROM events e JOIN runs r ON r.id = e.run_id JOIN actors a ON a.id = e.actor_id LEFT JOIN prompts p ON p.id = e.prompt_id`;
+    const changes = this.all(`${columns} WHERE e.kind IN ('file_change', 'human_edit') AND e.path IN (${paths.map(() => "?").join(", ")})`, ...paths);
+    const commits = !repository ? [] : this.all(
+      `${columns} WHERE e.kind = 'commit' AND COALESCE(json_extract(e.payload, '$.root'), ?1) = ?1
+         AND EXISTS (SELECT 1 FROM json_each(e.payload, '$.files') f WHERE json_extract(f.value, '$.path') = ?2) ORDER BY e.ts`, repository.root, repository.path);
+    const used = new Set<Row>();
+    const entries = changes.map((row) => {
+      const prompts = this.promptAndParents(row.prompt_id as string | null);
+      // Commit times are whole seconds.
+      const commit = commits.find((candidate) => prompts.has(String(candidate.prompt_id)) && Number(candidate.ts) + 999 >= Number(row.ts));
+      if (commit) used.add(commit);
+      return fileEntry(row, commit ?? null, null);
+    });
+    // Commits whose change to this file nobody reported.
+    for (const commit of commits) if (!used.has(commit)) entries.push(fileEntry(commit, commit, repository!.path));
+    return entries.sort((a, b) => b.ts - a.ts);
+  }
+
+  private promptAndParents(promptId: string | null): Set<string> {
+    const rows = this.all("WITH RECURSIVE up(id) AS (SELECT ? UNION SELECT p.parent_id FROM prompts p JOIN up ON p.id = up.id WHERE p.parent_id IS NOT NULL) SELECT id FROM up WHERE id IS NOT NULL", promptId);
+    return new Set(rows.map((row) => String(row.id)));
+  }
+
+  commitPrompts(sha: string): CommitPrompt[] {
+    return this.all("SELECT l.run_id, l.prompt_id, l.event_id, l.source, p.title FROM commit_links l JOIN prompts p ON p.id = l.prompt_id WHERE l.sha = ? ORDER BY p.ts, p.ord", sha).map((row) => ({
+      runId: String(row.run_id),
+      promptId: String(row.prompt_id),
+      eventId: String(row.event_id),
+      title: String(row.title),
+      source: row.source as Source,
+    }));
+  }
+
+  linkedCommits(): Set<string> {
+    return new Set(this.all("SELECT DISTINCT sha FROM commit_links").map((row) => String(row.sha)));
+  }
+
   // --- Lookups for linking commits and attributing file changes ---
 
   runInfo(runId: string): RunInfo | null {
@@ -484,6 +650,44 @@ export class Store {
 function tokens(row: Row): Tokens {
   const value = (key: string) => (row[key] === null || row[key] === undefined ? null : Number(row[key]));
   return { input: value("input"), output: value("output"), cacheRead: value("cache_read"), cacheWrite: value("cache_write") };
+}
+
+/** Texts to take an excerpt from, best first. */
+function searchable(row: Row): string[] {
+  const summary = String(row.path ?? row.summary).replaceAll(`${String(row.cwd ?? "")}/`, "");
+  if (typeof row.body !== "string") return [summary];
+  if (row.kind === "prompt") return [summary, row.body];
+  const payload = JSON.parse(row.body) as Record<string, unknown>;
+  const texts = ["text", "message", "command", "output", "diff", "body", "sha"].map((field) => payload[field]).filter((value) => typeof value === "string");
+  return [summary, ...texts, ...[payload.input, payload.files].flatMap(textValues)];
+}
+
+function textValues(value: unknown): string[] {
+  if (typeof value === "string") return [value];
+  return value && typeof value === "object" ? Object.values(value).flatMap(textValues) : [];
+}
+
+function fileEntry(row: Row, commit: Row | null, committedPath: string | null): FileHistoryEntry {
+  type Payload = { path?: string; sha?: string; linkSource?: Source; operation?: string; additions?: number | null; deletions?: number | null; files?: Payload[] };
+  const payload = JSON.parse(String(row.payload)) as Payload;
+  const size = committedPath === null ? payload : payload.files?.find((file) => file.path === committedPath);
+  const link = commit ? (JSON.parse(String(commit.payload)) as Payload) : null;
+  return {
+    id: String(row.id),
+    kind: row.kind as FileHistoryEntry["kind"],
+    runId: String(row.run_id),
+    runTitle: String(row.run_title),
+    promptTitle: row.prompt_title as string | null,
+    ts: Number(row.ts),
+    source: row.source as Source,
+    actor: String(row.actor),
+    actorType: row.actor_type as FileHistoryEntry["actorType"],
+    model: row.model as string | null,
+    operation: payload.operation ?? null,
+    additions: size?.additions ?? null,
+    deletions: size?.deletions ?? null,
+    commit: commit && link ? { sha: link.sha!, subject: String(commit.summary), source: link.linkSource!, eventId: String(commit.id) } : null,
+  };
 }
 
 function actorOf(row: Row): Actor {
