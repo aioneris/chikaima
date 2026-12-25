@@ -29,7 +29,7 @@ async function until(what, check, ms = 10_000) {
 
 exports.run = async () => {
   const extension = vscode.extensions.getExtension("chikaima.chikaima");
-  const { store } = await extension.activate();
+  const { store, comparer, comparisons } = await extension.activate();
   assert.equal(store.isRecording(), false, "recording must wait for consent");
   await vscode.commands.executeCommand("chikaima.startRecording");
   assert.equal(store.isRecording(), true);
@@ -101,6 +101,18 @@ exports.run = async () => {
   const [written] = store.fileHistory([file], { root: project, path: "greet.ts" }).filter((entry) => entry.kind === "file_change");
   assert.equal(written.commit.subject, "Add greeting module");
   step("search, file history and commit lookup open");
+
+  await vscode.commands.executeCommand("chikaima.compare");
+  await until("the compare page", () => tabs().includes("Compare Agents"));
+  const before = store.runs().length;
+  const id = await comparisons.start(project, "Write the right answer", [{ adapter: "claude-code", model: "" }, { adapter: "codex", model: "gpt-chosen" }]);
+  await comparer.wait(id);
+  const { entries } = store.comparison(id, false);
+  assert.deepEqual(entries.map((entry) => [entry.state, entry.models[0], entry.checks.length]), [["done", "claude-fake", 2], ["done", "gpt-chosen", 2]]);
+  assert.equal(store.runs().length, before + 2);
+  await until("the comparison page", () => tabs().some((label) => label.startsWith("Compare: Write")));
+  assert.equal(fs.existsSync(path.join(project, "answer.txt")), false);
+  step("two agents are compared side by side");
   if (process.env.CHIKAIMA_PAUSE_MS) await new Promise((done) => setTimeout(done, Number(process.env.CHIKAIMA_PAUSE_MS)));
 
   await vscode.commands.executeCommand("chikaima.pauseRecording");
