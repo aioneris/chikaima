@@ -2,33 +2,64 @@
   "name": "chikaima",
   "displayName": "Chikaima",
   "description": "A traceable, comparable record of what AI coding agents do in your project.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "chikaima",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "engines": { "vscode": "^1.110.0" },
-  "categories": ["AI", "Other"],
-  "extensionKind": ["workspace"],
+  "engines": {
+    "vscode": "^1.110.0"
+  },
+  "categories": [
+    "AI",
+    "Other"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
   "capabilities": {
-    "untrustedWorkspaces": { "supported": false, "description": "Chikaima runs git, and the checks you configure, in the workspace." },
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Chikaima runs git, and the checks you configure, in the workspace."
+    },
     "virtualWorkspaces": false
   },
   "main": "./dist/extension.cjs",
-  "activationEvents": ["onStartupFinished"],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "contributes": {
     "commands": [
       { "command": "chikaima.startRecording", "title": "Start Recording", "category": "Chikaima", "icon": "$(record)" },
       { "command": "chikaima.pauseRecording", "title": "Pause Recording", "category": "Chikaima", "icon": "$(debug-pause)" },
       { "command": "chikaima.openRun", "title": "Open Run", "category": "Chikaima" },
+      { "command": "chikaima.search", "title": "Search History", "category": "Chikaima", "icon": "$(search)" },
+      { "command": "chikaima.fileHistory", "title": "Show Agent History of File", "category": "Chikaima", "icon": "$(history)" },
+      { "command": "chikaima.findCommit", "title": "Find Run for Commit…", "category": "Chikaima", "icon": "$(git-commit)" },
       { "command": "chikaima.importSession", "title": "Import Past Session…", "category": "Chikaima", "icon": "$(cloud-download)" },
       { "command": "chikaima.runChecks", "title": "Run Checks", "category": "Chikaima", "icon": "$(beaker)" },
       { "command": "chikaima.deleteRun", "title": "Delete Run…", "category": "Chikaima", "icon": "$(trash)" },
       { "command": "chikaima.installHook", "title": "Install Commit Hook…", "category": "Chikaima" },
       { "command": "chikaima.removeHook", "title": "Remove Commit Hook", "category": "Chikaima" }
     ],
-    "viewsContainers": { "activitybar": [{ "id": "chikaima", "title": "Chikaima", "icon": "media/icon.svg" }] },
-    "views": { "chikaima": [{ "id": "chikaima.runs", "name": "Runs", "icon": "media/icon.svg" }] },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "chikaima",
+          "title": "Chikaima",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "chikaima": [
+        {
+          "id": "chikaima.runs",
+          "name": "Runs",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
     "viewsWelcome": [
       {
         "view": "chikaima.runs",
@@ -40,13 +71,19 @@
         "contents": "Recording. Send Claude Code a prompt in this project and the run will appear here.\n[Import Past Session](command:chikaima.importSession)",
         "when": "chikaima.ready && chikaima.recording"
       },
-      { "view": "chikaima.runs", "contents": "Open a folder to record agent runs.", "when": "workspaceFolderCount == 0" }
+      {
+        "view": "chikaima.runs",
+        "contents": "Open a folder to record agent runs.",
+        "when": "workspaceFolderCount == 0"
+      }
     ],
     "menus": {
       "view/title": [
         { "command": "chikaima.startRecording", "when": "view == chikaima.runs && chikaima.ready && !chikaima.recording", "group": "navigation@1" },
         { "command": "chikaima.pauseRecording", "when": "view == chikaima.runs && chikaima.recording", "group": "navigation@1" },
-        { "command": "chikaima.importSession", "when": "view == chikaima.runs && chikaima.ready", "group": "navigation@2" }
+        { "command": "chikaima.search", "when": "view == chikaima.runs && chikaima.ready", "group": "navigation@2" },
+        { "command": "chikaima.findCommit", "when": "view == chikaima.runs && chikaima.ready", "group": "navigation@3" },
+        { "command": "chikaima.importSession", "when": "view == chikaima.runs && chikaima.ready", "group": "1_history@3" }
       ],
       "view/item/context": [
         { "command": "chikaima.runChecks", "when": "view == chikaima.runs && viewItem == run", "group": "inline@1" },
@@ -55,12 +92,21 @@
       "commandPalette": [
         { "command": "chikaima.startRecording", "when": "chikaima.ready && !chikaima.recording" },
         { "command": "chikaima.pauseRecording", "when": "chikaima.recording" },
+        { "command": "chikaima.search", "when": "chikaima.ready" },
+        { "command": "chikaima.fileHistory", "when": "chikaima.ready" },
+        { "command": "chikaima.findCommit", "when": "chikaima.ready" },
         { "command": "chikaima.openRun", "when": "chikaima.ready" },
         { "command": "chikaima.importSession", "when": "chikaima.ready" },
         { "command": "chikaima.runChecks", "when": "chikaima.ready" },
         { "command": "chikaima.deleteRun", "when": "chikaima.ready" },
         { "command": "chikaima.installHook", "when": "chikaima.ready" },
         { "command": "chikaima.removeHook", "when": "chikaima.ready" }
+      ],
+      "explorer/context": [
+        { "command": "chikaima.fileHistory", "when": "resourceScheme == file && chikaima.ready && !explorerResourceIsFolder", "group": "4_timeline@9" }
+      ],
+      "editor/title/context": [
+        { "command": "chikaima.fileHistory", "when": "resourceScheme == file && chikaima.ready", "group": "4_timeline@9" }
       ]
     },
     "configuration": {
@@ -73,28 +119,52 @@
           "markdownDescription": "Commands that **Chikaima: Run Checks** runs to test a run's result, for example `{ \"name\": \"Unit tests\", \"kind\": \"test\", \"command\": \"npm test\" }`. They run in the workspace folder, only when you ask.",
           "items": {
             "type": "object",
-            "required": ["name", "kind", "command"],
+            "required": [
+              "name",
+              "kind",
+              "command"
+            ],
             "additionalProperties": false,
             "properties": {
-              "name": { "type": "string" },
-              "kind": { "type": "string", "enum": ["test", "build"] },
-              "command": { "type": "string" }
+              "name": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "test",
+                  "build"
+                ]
+              },
+              "command": {
+                "type": "string"
+              }
             }
           }
         },
         "chikaima.testCommandPatterns": {
-          "type": "array", "items": { "type": "string" }, "default": [], "scope": "window",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "window",
           "description": "Extra regular expressions that identify test commands an agent runs."
         },
         "chikaima.buildCommandPatterns": {
-          "type": "array", "items": { "type": "string" }, "default": [], "scope": "window",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "window",
           "description": "Extra regular expressions that identify build, lint and type-check commands an agent runs."
         }
       }
     }
   },
   "scripts": {
-    "check": "tsc -p . && tsc --ignoreConfig --noEmit --allowJs --checkJs --strict --lib es2023,dom,dom.iterable media/timeline.js",
+    "check": "tsc -p . && for page in timeline search file; do tsc --ignoreConfig --noEmit --allowJs --checkJs --strict --lib es2023,dom,dom.iterable media/common.js media/$page.js || exit 1; done",
     "test": "node --test \"test/*.test.ts\"",
     "build": "esbuild src/extension.ts --bundle --platform=node --target=node22 --format=cjs --external:vscode --outfile=dist/extension.cjs",
     "watch": "npm run build -- --sourcemap --watch",

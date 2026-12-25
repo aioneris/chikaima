@@ -6,10 +6,13 @@ import * as vscode from "vscode";
 import { ClaudeCodeAdapter } from "./adapters/claudeCode.ts";
 import type { LogFile } from "./adapters/types.ts";
 import { compileRules } from "./core/classify.ts";
+import { recentCommits, resolveCommit } from "./core/git.ts";
 import { HookError, installHook, isHookInstalled, uninstallHook } from "./core/hook.ts";
 import { Store } from "./core/store.ts";
 import { localHuman, Recorder, type Check } from "./recorder.ts";
+import { FileHistoryPanels } from "./ui/fileHistory.ts";
 import { describeRun, RunsView } from "./ui/runs.ts";
+import { SearchPanel } from "./ui/search.ts";
 import { TimelinePanels } from "./ui/timeline.ts";
 
 let shutdown: (() => Promise<void>) | undefined;
@@ -22,10 +25,13 @@ export async function activate(context: vscode.ExtensionContext) {
   const recorder = new Recorder(store, [adapter], log);
   const runsView = new RunsView(store);
   const panels = new TimelinePanels(store, context.extensionUri);
+  const openRun = (runId: string, id: string) => panels.open(runId, id);
+  const search = new SearchPanel(store, context.extensionUri, openRun);
+  const files = new FileHistoryPanels(store, context.extensionUri, () => recorder.repositories(), openRun);
   const status = vscode.window.createStatusBarItem("chikaima.status", vscode.StatusBarAlignment.Right, 90);
   status.name = "Chikaima recording";
   shutdown = async () => {
-    panels.dispose();
+    for (const pages of [panels, search, files]) pages.dispose();
     await recorder.stop();
     store.close();
   };
@@ -77,6 +83,7 @@ export async function activate(context: vscode.ExtensionContext) {
     recorder.onDidChange((runs) => {
       runsView.refresh();
       panels.update(runs);
+      files.refresh();
     }),
     command("startRecording", start),
     command("pauseRecording", async () => {
@@ -100,6 +107,25 @@ export async function activate(context: vscode.ExtensionContext) {
       panels.close(summary.id);
       store.deleteRun(summary.id);
       runsView.refresh();
+      search.refresh();
+      files.refresh();
+    }),
+    command("search", () => search.open()),
+    command("fileHistory", async (uri?: vscode.Uri) => {
+      const file = uri ?? vscode.window.activeTextEditor?.document.uri;
+      if (file?.scheme === "file") return files.open(file.fsPath);
+      void vscode.window.showInformationMessage("Open a file first, or right-click one in the Explorer, to see its agent history.");
+    }),
+    command("findCommit", async (name?: string) => {
+      const sha = typeof name === "string" ? await resolveAny(await recorder.repositories(), name) : await pickCommit(store, await recorder.repositories());
+      if (sha === undefined) return;
+      const prompts = sha === null ? [] : store.commitPrompts(sha);
+      if (prompts.length === 0) {
+        return void vscode.window.showInformationMessage(sha === null ? "Git does not know that commit." : `No recorded prompt is linked to ${sha.slice(0, 8)}. It may have been made without an agent, or while recording was off.`);
+      }
+      const choice = prompts.length === 1 ? { prompt: prompts[0]! } : await vscode.window.showQuickPick(
+        prompts.map((prompt) => ({ label: prompt.title, description: prompt.source, prompt })), { placeHolder: "Several prompts led to this commit. Choose one to open" });
+      if (choice) openRun(choice.prompt.runId, choice.prompt.eventId);
     }),
     command("importSession", async () => {
       const files = await adapter.discover(recorder.folders());
@@ -161,6 +187,40 @@ export async function activate(context: vscode.ExtensionContext) {
       });
   }
   return { store, recorder };
+}
+
+async function resolveAny(repositories: string[], name: string): Promise<string | null> {
+  for (const root of repositories) {
+    const sha = await resolveCommit(root, name.trim());
+    if (sha) return sha;
+  }
+  return null;
+}
+
+/** Lists recent commits, linked ones marked, and accepts anything git understands. Undefined when cancelled, null when unknown. */
+async function pickCommit(store: Store, repositories: string[]): Promise<string | null | undefined> {
+  const linked = store.linkedCommits();
+  const commits = (await Promise.all(repositories.map((root) => recentCommits(root, 200)))).flat().sort((a, b) => b.ts - a.ts);
+  const picker = vscode.window.createQuickPick<vscode.QuickPickItem & { sha: string }>();
+  picker.placeholder = "Choose a commit, or enter a SHA, tag or branch";
+  picker.matchOnDescription = true;
+  picker.items = commits.map(({ sha, ts, author, subject }) => ({
+    label: `$(${linked.has(sha) ? "history" : "git-commit"}) ${subject}`,
+    description: `${sha.slice(0, 8)} · ${author} · ${new Date(ts).toLocaleDateString()}${linked.has(sha) ? " · recorded" : ""}`,
+    sha,
+  }));
+  return new Promise((resolve) => {
+    picker.onDidAccept(() => {
+      const [item] = picker.selectedItems;
+      resolve(item ? item.sha : picker.value.trim() ? resolveAny(repositories, picker.value) : undefined);
+      picker.hide();
+    });
+    picker.onDidHide(() => {
+      resolve(undefined);
+      picker.dispose();
+    });
+    picker.show();
+  });
 }
 
 export async function deactivate(): Promise<void> {

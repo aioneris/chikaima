@@ -89,7 +89,18 @@ exports.run = async () => {
   assert.deepEqual(checks, [["Unit tests", true, 0], ["Lint", false, 3]]);
   step("configured checks run and attach their results");
 
-  await vscode.commands.executeCommand("chikaima.openRun", run);
+  const tabs = () => vscode.window.tabGroups.all.flatMap((group) => group.tabs).map((tab) => tab.label);
+  await vscode.commands.executeCommand("workbench.action.closeAllEditors");
+  await vscode.commands.executeCommand("chikaima.findCommit", "HEAD");
+  await until("the commit to open its run", () => tabs().some((label) => label.startsWith("Add a greeting")));
+  await vscode.commands.executeCommand("chikaima.fileHistory", vscode.Uri.file(file));
+  await until("the file history page", () => tabs().includes("Agent History: greet.ts"));
+  await vscode.commands.executeCommand("chikaima.search");
+  await until("the search page", () => tabs().includes("Search Agent History"));
+  assert.deepEqual(store.search({ text: "punctuation" }).hits.map((hit) => hit.kind), ["command"]);
+  const [written] = store.fileHistory([file], { root: project, path: "greet.ts" }).filter((entry) => entry.kind === "file_change");
+  assert.equal(written.commit.subject, "Add greeting module");
+  step("search, file history and commit lookup open");
   if (process.env.CHIKAIMA_PAUSE_MS) await new Promise((done) => setTimeout(done, Number(process.env.CHIKAIMA_PAUSE_MS)));
 
   await vscode.commands.executeCommand("chikaima.pauseRecording");

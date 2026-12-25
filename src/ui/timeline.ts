@@ -1,14 +1,15 @@
-import { randomBytes } from "node:crypto";
 import { isAbsolute, join } from "node:path";
 
 import * as vscode from "vscode";
 
 import type { Store } from "../core/store.ts";
+import { createPage } from "./page.ts";
 
 type Message =
   | { type: "ready" }
   | { type: "detail"; id: string; of: "prompt" | "event" }
   | { type: "openFile"; path: string }
+  | { type: "fileHistory"; path: string }
   | { type: "copy"; text: string }
   | { type: "checks" };
 
@@ -23,26 +24,30 @@ export class TimelinePanels implements vscode.Disposable {
     this.extensionUri = extensionUri;
   }
 
-  open(runId: string): void {
+  /** Shows a run, scrolled to one of its prompts or events if given. */
+  open(runId: string, reveal?: string): void {
     const existing = this.panels.get(runId);
-    if (existing) return existing.reveal();
+    if (existing) {
+      existing.reveal();
+      if (reveal) void existing.webview.postMessage({ type: "reveal", id: reveal });
+      return;
+    }
     const run = this.store.runSummary(runId);
     if (!run) return;
-    const media = vscode.Uri.joinPath(this.extensionUri, "media");
-    const panel = vscode.window.createWebviewPanel("chikaima.run", run.title.slice(0, 40), vscode.ViewColumn.Active, {
-      enableScripts: true,
-      localResourceRoots: [media],
-      retainContextWhenHidden: true,
+    const panel = createPage(this.extensionUri, {
+      viewType: "chikaima.run", title: run.title.slice(0, 40), script: "timeline",
+      body: `<header id="header"></header><main id="timeline" aria-label="Timeline"></main>`,
     });
-    panel.iconPath = vscode.Uri.joinPath(media, "icon.svg");
     this.panels.set(runId, panel);
     panel.onDidDispose(() => {
       this.panels.delete(runId);
       clearTimeout(this.pending.get(runId));
       this.pending.delete(runId);
     });
-    panel.webview.onDidReceiveMessage((message: Message) => this.receive(runId, panel, message));
-    panel.webview.html = page(panel.webview, media);
+    panel.webview.onDidReceiveMessage((message: Message) => {
+      this.receive(runId, panel, message);
+      if (message.type === "ready" && reveal) void panel.webview.postMessage({ type: "reveal", id: reveal });
+    });
   }
 
   /** Redraws open panels, at most about twice a second during busy runs. */
@@ -74,9 +79,11 @@ export class TimelinePanels implements vscode.Disposable {
         void panel.webview.postMessage({ type: "detail", id: message.id, payload });
         return;
       }
-      case "openFile": {
+      case "openFile":
+      case "fileHistory": {
         const cwd = this.store.runInfo(runId)?.cwd ?? "";
         const path = isAbsolute(message.path) ? message.path : join(cwd, message.path);
+        if (message.type === "fileHistory") return void vscode.commands.executeCommand("chikaima.fileHistory", vscode.Uri.file(path));
         void vscode.window.showTextDocument(vscode.Uri.file(path), { viewColumn: vscode.ViewColumn.Beside, preview: true }).then(undefined, () =>
           vscode.window.showInformationMessage(`${message.path} can't be opened. It may have been moved or deleted since this run.`),
         );
@@ -93,24 +100,4 @@ export class TimelinePanels implements vscode.Disposable {
   dispose(): void {
     for (const panel of [...this.panels.values()]) panel.dispose();
   }
-}
-
-function page(webview: vscode.Webview, media: vscode.Uri): string {
-  const nonce = randomBytes(16).toString("base64");
-  const uri = (name: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, name)).toString();
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}'">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="stylesheet" href="${uri("timeline.css")}">
-<title>Run</title>
-</head>
-<body>
-<header id="header"></header>
-<main id="timeline" aria-label="Timeline"></main>
-<script nonce="${nonce}" src="${uri("timeline.js")}"></script>
-</body>
-</html>`;
 }
