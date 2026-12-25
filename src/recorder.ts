@@ -49,6 +49,7 @@ export class Recorder implements vscode.Disposable {
   private timer: NodeJS.Timeout | undefined;
   private ticking: Promise<void> | null = null;
   private disposed = false;
+  private hold: Promise<unknown> = Promise.resolve();
   private readonly worktrees: () => string[];
   private readonly store: Store;
   private readonly log: vscode.LogOutputChannel;
@@ -101,10 +102,18 @@ export class Recorder implements vscode.Disposable {
 
   /** One round of catching up. Safe to call at any time. */
   tick(): Promise<void> {
-    this.ticking ??= this.work()
+    this.ticking ??= this.hold.then(() => this.work())
       .catch((error: unknown) => this.log.error(error instanceof Error ? error : String(error)))
       .finally(() => (this.ticking = null));
     return this.ticking;
+  }
+
+  /** Lets long work use the database alone. Agents' logs are read when it ends, so nothing is missed. */
+  async whilePaused<T>(work: () => Promise<T>): Promise<T> {
+    await this.ticking;
+    const result = this.hold.then(work);
+    this.hold = result.catch(() => undefined);
+    return result;
   }
 
   private async work(): Promise<void> {
