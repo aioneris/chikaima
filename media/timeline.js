@@ -1,6 +1,6 @@
 // @ts-check
 (() => {
-  const { el, vscode, diffStat, clock, labels } = ui;
+  const { el, vscode, diffStat, clock, labels, duration, tokenText, tokenDetail, agentNames } = ui;
   const header = /** @type {HTMLElement} */ (document.getElementById("header"));
   const timeline = /** @type {HTMLElement} */ (document.getElementById("timeline"));
 
@@ -27,31 +27,9 @@
     time: "matched by time only",
   };
 
-  const number = new Intl.NumberFormat();
-  const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 
   /** @param {string} path */
   const shortPath = (path) => (cwd && (path.startsWith(cwd + "/") || path.startsWith(cwd + "\\")) ? path.slice(cwd.length + 1) : path);
-  /** @param {number} ms */
-  function duration(ms) {
-    const seconds = Math.round(ms / 1000);
-    if (seconds < 60) return `${seconds}s`;
-    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-    return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
-  }
-
-  /** @param {any} entry */
-  function tokenText(entry) {
-    if (entry.input === null && entry.output === null) return "tokens not reported";
-    const input = (entry.input ?? 0) + (entry.cacheRead ?? 0) + (entry.cacheWrite ?? 0);
-    return `${compact.format(input)} in · ${entry.output === null ? "?" : compact.format(entry.output)} out`;
-  }
-  /** @param {any} entry */
-  function tokenDetail(entry) {
-    const show = (/** @type {number | null} */ value) => (value === null ? "not reported" : number.format(value));
-    return `New input: ${show(entry.input)}\nRead from cache: ${show(entry.cacheRead)}\nWritten to cache: ${show(entry.cacheWrite)}\nOutput: ${show(entry.output)}`;
-  }
-
   /** One label for several values. @param {string[]} sources */
   const mixed = (sources) => (sources.every((source) => source === sources[0]) ? sources[0] : "partly inferred");
 
@@ -85,7 +63,7 @@
     const facts = [
       ["Tokens", tokenText(run), run.input === null ? "" : "reported", tokenDetail(run)],
       ["Cost", run.costUsd === null ? "Not reported" : `$${run.costUsd.toFixed(2)}${run.costPartial ? " or more" : ""}`, run.costUsd === null ? "" : "reported, whole session",
-        run.costUsd === null ? "Claude Code reports cost when a session ends. Chikaima does not guess it." : "Claude Code reports cost for a whole session, not for each prompt."],
+        run.costUsd === null ? `${agentNames[run.adapter] ?? "This agent"} ${run.adapter === "codex" ? "does not report cost" : "reports cost when a session ends"}. Chikaima does not guess it.` : "Claude Code reports cost for a whole session, not for each prompt."],
       ["Files", files.count === 0 ? "None changed" : el("span", {}, `${files.count} · `, diffStat(files.additions, files.deletions)),
         files.unknown > 0 ? `${files.unknown} of unknown size` : files.count === 0 ? "" : files.estimated ? "partly estimated" : "reported", ""],
       ["Checks", checks.length === 0 ? "None seen" : [passed && `${passed} passed`, failed && `${failed} failed`, unclear && `${unclear} unclear`].filter(Boolean).join(", "),
@@ -96,14 +74,14 @@
     header.replaceChildren(
       el("h1", {}, run.title),
       el("p", { class: "muted" }, [
-        `Claude Code${run.agentVersion ? ` ${run.agentVersion}` : ""}`, run.models.join(", ") || "model not reported", run.branch,
+        `${agentNames[run.adapter] ?? run.adapter}${run.agentVersion ? ` ${run.agentVersion}` : ""}`, run.models.join(", ") || "model not reported", run.branch,
         new Date(run.startedAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }), `${duration(run.lastAt - run.startedAt)} from first to last activity`,
       ].filter(Boolean).join(" · ")),
       el("dl", {}, facts.map(([name, value, source, title]) => el("div", { title: title || null }, el("dt", {}, name), el("dd", {}, value), el("dd", { class: "source" }, source)))),
       el("div", { class: "toolbar" },
         el("div", { class: "filters", role: "group", "aria-label": "Show" },
           FILTERS.map(([id, label]) => el("button", { "aria-pressed": String(filter === id), onclick: () => { filter = /** @type {string} */ (id); render(); } }, label))),
-        el("button", { class: "primary", onclick: () => vscode.postMessage({ type: "checks" }) }, "Run checks")),
+        el("button", { class: "primary", onclick: () => vscode.postMessage(view.comparisonId ? { type: "comparison", id: view.comparisonId } : { type: "checks" }) }, view.comparisonId ? "Open comparison" : "Run checks")),
     );
   }
 
@@ -208,7 +186,7 @@
     const files = fileTotals(inside);
     const isOpen = filter !== "all" || open.has(prompt.id) || (latest && !closed.has(prompt.id));
     const last = Math.max(prompt.ts, ...inside.slice(-1).map((/** @type {any} */ event) => event.ts));
-    const rows = isOpen ? eventRows(events, index) : [];
+    const rows = isOpen ? eventRows(events, index, index.unplaced.get(prompt.id) ?? []) : [];
     if (filter !== "all" && rows.length === 0) return null;
     const full = `text:${prompt.id}`;
 
@@ -234,10 +212,18 @@
   }
 
   /** A tool call, its result and its effects read as one step, so results sit under the call that caused them.
-   * @param {any[]} events @param {any} index @returns {any[]} */
-  function eventRows(events, index) {
-    const out = [];
+   * @param {any[]} events @param {any} index @param {any[]} [prompts] Subagents known by their parent prompt only, placed by time. @returns {any[]} */
+  function eventRows(events, index, prompts = []) {
+    /** @type {any[]} */ const out = [];
+    const waiting = [...prompts];
+    const place = (/** @type {number} */ until) => {
+      while (waiting.length > 0 && waiting[0].ts <= until) {
+        const node = promptSection(waiting.shift(), index, false);
+        if (node) out.push(el("li", {}, node));
+      }
+    };
     for (const event of events) {
+      place(event.ts);
       if (event.kind === "session_cost") continue;
       if (filter !== "all") {
         if (matches(event)) out.push(row(event, []));
@@ -258,6 +244,7 @@
       };
       out.push(...step(event));
     }
+    place(Infinity);
     return out;
   }
 
@@ -266,6 +253,7 @@
     /** @type {Map<string, any[]>} */ const children = new Map();
     /** @type {Map<string, any[]>} */ const subagents = new Map();
     /** @type {Map<string, any[]>} */ const nestedPrompts = new Map();
+    /** @type {Map<string, any[]>} */ const unplaced = new Map();
     const ids = new Set(view.events.map((/** @type {any} */ event) => event.id));
     const push = (/** @type {Map<any, any[]>} */ map, /** @type {any} */ key, /** @type {any} */ value) => (map.has(key) ? map.get(key)?.push(value) : map.set(key, [value]));
     for (const event of view.events) {
@@ -274,11 +262,12 @@
     }
     for (const prompt of view.prompts) {
       if (prompt.parentEventId && ids.has(prompt.parentEventId)) push(subagents, prompt.parentEventId, prompt);
+      else if (prompt.parentId) push(unplaced, prompt.parentId, prompt);
       if (prompt.parentId) push(nestedPrompts, prompt.parentId, prompt);
     }
     /** Everything under a prompt, including its subagents. @type {(id: string) => any[]} */
     const all = (id) => [...(events.get(id) ?? []), ...(nestedPrompts.get(id) ?? []).flatMap((prompt) => all(prompt.id))].sort((a, b) => a.ts - b.ts);
-    return { events, children, subagents, ids, all };
+    return { events, children, subagents, unplaced, ids, all };
   }
 
   function render() {
@@ -287,7 +276,7 @@
     const scroll = document.documentElement.scrollTop;
     renderHeader();
     const index = buildIndex();
-    const top = view.prompts.filter((/** @type {any} */ prompt) => !(prompt.parentEventId && index.ids.has(prompt.parentEventId)));
+    const top = view.prompts.filter((/** @type {any} */ prompt) => !prompt.parentId);
     const loose = (index.events.get(null) ?? []).filter((event) => event.kind !== "session_cost" && !(event.parentId && index.ids.has(event.parentId)) && matches(event));
     /** @type {Array<{ ts: number, node: any }>} */
     const entries = top.map((/** @type {any} */ prompt) => ({ ts: prompt.ts, node: promptSection(prompt, index, prompt === top[top.length - 1]) }));
@@ -332,7 +321,7 @@
 
   window.addEventListener("message", ({ data }) => {
     if (data.type === "run") {
-      view = data.view;
+      view = { ...data.view, comparisonId: data.comparisonId };
       cwd = data.cwd;
     } else if (data.type === "detail") {
       details.set(data.id, data.payload);

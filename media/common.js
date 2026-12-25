@@ -1,6 +1,8 @@
 // @ts-check
 /* Shared by every Chikaima page. Recorded text always goes through el(), which never parses HTML. */
 const ui = (() => {
+  const number = new Intl.NumberFormat();
+  const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
   /** @param {string} tag @param {Record<string, any>} [props] @param {...any} children */
   function el(tag, props = {}, ...children) {
     const node = document.createElement(tag);
@@ -20,8 +22,33 @@ const ui = (() => {
     return el("span", { class: "stat" }, el("span", { class: "add" }, `+${additions ?? "?"}`), " ", el("span", { class: "del" }, `−${deletions ?? "?"}`));
   }
 
+  /** @param {number} ms */
+  function duration(ms) {
+    const seconds = Math.round(ms / 1000);
+    if (seconds < 60) return `${seconds}s`;
+    if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+    return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+  }
+
+  /** @param {any} entry */
+  function tokenText(entry) {
+    if (entry.input === null && entry.output === null) return "tokens not reported";
+    const input = (entry.input ?? 0) + (entry.cacheRead ?? 0) + (entry.cacheWrite ?? 0);
+    return `${compact.format(input)} in · ${entry.output === null ? "?" : compact.format(entry.output)} out`;
+  }
+  /** @param {any} entry */
+  function tokenDetail(entry) {
+    const show = (/** @type {number | null} */ value) => (value === null ? "not reported" : number.format(value));
+    return `New input: ${show(entry.input)}\nRead from cache: ${show(entry.cacheRead)}\nWritten to cache: ${show(entry.cacheWrite)}\nOutput: ${show(entry.output)}`;
+  }
+
   return {
     el,
+    duration,
+    tokenText,
+    tokenDetail,
+    /** @type {Record<string, string>} */
+    agentNames: { "claude-code": "Claude Code", codex: "Codex" },
     diffStat,
     // @ts-ignore: provided by VS Code
     vscode: acquireVsCodeApi(),

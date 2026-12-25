@@ -11,7 +11,8 @@ type Message =
   | { type: "openFile"; path: string }
   | { type: "fileHistory"; path: string }
   | { type: "copy"; text: string }
-  | { type: "checks" };
+  | { type: "checks" }
+  | { type: "comparison"; id: string };
 
 export class TimelinePanels implements vscode.Disposable {
   private readonly panels = new Map<string, vscode.WebviewPanel>();
@@ -67,7 +68,7 @@ export class TimelinePanels implements vscode.Disposable {
 
   private send(runId: string): void {
     const view = this.store.runView(runId);
-    if (view) void this.panels.get(runId)?.webview.postMessage({ type: "run", view, cwd: this.store.runInfo(runId)?.cwd ?? null });
+    if (view) void this.panels.get(runId)?.webview.postMessage({ type: "run", view, comparisonId: this.store.comparisonOfRun(runId), cwd: this.store.runInfo(runId)?.cwd ?? null });
   }
 
   private receive(runId: string, panel: vscode.WebviewPanel, message: Message): void {
@@ -91,6 +92,9 @@ export class TimelinePanels implements vscode.Disposable {
       }
       case "copy":
         void vscode.env.clipboard.writeText(message.text);
+        return;
+      case "comparison":
+        void vscode.commands.executeCommand("chikaima.openComparison", { id: message.id });
         return;
       case "checks":
         void vscode.commands.executeCommand("chikaima.runChecks", { id: runId });

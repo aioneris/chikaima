@@ -4,8 +4,10 @@ import type { RunSummary, Store } from "../core/store.ts";
 
 export const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 
+const AGENTS: Record<string, string> = { "claude-code": "Claude", codex: "Codex" };
+
 export function describeRun(run: RunSummary): string {
-  const parts = [ago(run.lastAt)];
+  const parts = [AGENTS[run.adapter] ?? run.adapter, ago(run.lastAt)];
   if (run.output !== null) parts.push(`${compact.format(run.output)} out`);
   if (run.costUsd !== null) parts.push(`$${run.costUsd.toFixed(2)}`);
   return parts.join(" · ");

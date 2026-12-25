@@ -99,3 +99,28 @@ mark { color: inherit; background: var(--vscode-editor-findMatchHighlightBackgro
   .row.result { grid-template-columns: 62px minmax(0, 1fr); }
   .row.result .status { display: none; }
 }
+
+/* Comparisons */
+textarea { font: inherit; width: 100%; margin: 12px 0 10px; padding: 7px 10px; resize: vertical; border-radius: 3px; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, var(--line)); }
+textarea:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+textarea::placeholder { color: var(--vscode-input-placeholderForeground); }
+.contestant { display: grid; grid-template-columns: 200px minmax(0, 1fr) 60px; gap: 8px; margin-bottom: 8px; align-items: center; }
+.notes li { margin: 3px 0; color: var(--muted); }
+.notes li.warn { color: var(--warn); }
+.task { white-space: pre-wrap; overflow-wrap: anywhere; }
+.scroll { overflow-x: auto; }
+table { width: 100%; margin: 10px 0; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: 7px 14px 7px 0; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); font-weight: normal; }
+thead th { font-weight: 600; }
+tbody th { color: var(--muted); }
+.versus { table-layout: fixed; min-width: 520px; }
+.versus tr > :first-child { width: 170px; overflow-wrap: anywhere; }
+.versus td { overflow-wrap: anywhere; }
+.versus td > select, .versus td > input { max-width: 220px; margin-top: 4px; display: block; }
+.actions { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.stars button { padding: 0 2px; font-size: 1.25em; line-height: 1; color: var(--line); }
+.stars button.on { color: var(--vscode-charts-yellow, #cca700); }
+.stars button:hover { color: var(--vscode-foreground); }
+h3 { margin: 6px 0 4px; font-size: 1em; font-weight: 600; }
+.messages { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+[hidden] { display: none !important; }
