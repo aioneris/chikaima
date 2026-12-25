@@ -1,0 +1,7 @@
+**
+!dist/extension.cjs
+!media/**
+!package.json
+!README.md
+!LICENSE
+!THIRD_PARTY_NOTICES.md
