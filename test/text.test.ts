@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { promptTitle } from "../src/adapters/claudeCode.ts";
+import { promptTitle } from "../src/adapters/text.ts";
 import { classifyCommand, outcomeOf } from "../src/core/classify.ts";
 import { diffSnippets } from "../src/core/diff.ts";
 import { cleanText, cleanValue, redactText } from "../src/core/redact.ts";

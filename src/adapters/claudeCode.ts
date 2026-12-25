@@ -6,15 +6,11 @@ import { classifyCommand, outcomeOf } from "../core/classify.ts";
 import { created, diffSnippets, fromHunks, type DiffStat, type Hunk } from "../core/diff.ts";
 import { stableId } from "../core/ids.ts";
 import type { Actor, EventItem, EventKind, FileChangePayload, RecordItem, RunInfo, Source } from "../core/types.ts";
+import { isObject, num, oneLine, promptTitle, str, type Json } from "./text.ts";
 import type { AdapterOptions, AgentAdapter, LogFile, LogParser } from "./types.ts";
 
 export const ADAPTER_ID = "claude-code";
 const SYSTEM: Actor = { type: "system", name: "Claude Code", model: null, provider: null };
-
-type Json = Record<string, unknown>;
-const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
-const str = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
-const num = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
 
 export const eventIdForToolCall = (sessionKey: string, toolUseId: string) => stableId("ev", sessionKey, "call", toolUseId);
 
@@ -25,19 +21,6 @@ function textOf(content: unknown): string {
     .map((block) => (!isObject(block) ? "" : block.type === "text" ? (str(block.text) ?? "") : block.type === "image" ? "[image]" : ""))
     .filter(Boolean)
     .join("\n");
-}
-
-export function oneLine(text: string, limit = 140): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > limit ? `${flat.slice(0, limit - 1)}…` : flat;
-}
-
-/** The person's own words, without the context tags that the editor wraps around them. */
-export function promptTitle(text: string): string {
-  const command = /<command-name>([^<]+)<\/command-name>/.exec(text);
-  if (command) return oneLine(`${command[1]} ${/<command-args>([^<]*)<\/command-args>/.exec(text)?.[1] ?? ""}`);
-  const own = text.replace(/<(ide_[a-z_]+|system-reminder|pasted_content)\b[^>]*>[\s\S]*?<\/\1>/g, " ");
-  return oneLine(own) || oneLine(text.replace(/<[^>]+>/g, " ")) || "(empty prompt)";
 }
 
 /** Amazon and Google put their name in message ids. Other ids do not identify the service, so it stays unknown. */
