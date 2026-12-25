@@ -155,10 +155,22 @@ const MIGRATIONS = [
     detail TEXT NOT NULL CHECK (detail IN ('full', 'activity'))
   ) STRICT;
   `,
+  // The index option "secure-delete" made deleting a long run take many seconds. Merging the index after a deletion
+  // removes the same words far sooner; see tidy(). Large runs are deleted in steps, and are hidden meanwhile.
+  `
+  INSERT INTO prompts_search(prompts_search, rank) VALUES ('secure-delete', 0);
+  INSERT INTO events_search(events_search, rank) VALUES ('secure-delete', 0);
+  CREATE TABLE removing (run_id TEXT PRIMARY KEY) STRICT;
+  -- Null: never record this session again. A time: only what came after it, because older activity passed its limit.
+  ALTER TABLE deleted_runs ADD COLUMN until_ts INTEGER;
+  `,
 ];
 
 /** Runs that did not work in the project folder itself: comparisons use worktrees, and shared runs happened elsewhere. */
-const ELSEWHERE = "(SELECT run_id FROM comparison_events WHERE run_id IS NOT NULL UNION SELECT run_id FROM shared_runs)";
+const ELSEWHERE = "(SELECT run_id FROM comparison_events WHERE run_id IS NOT NULL UNION SELECT run_id FROM shared_runs UNION SELECT run_id FROM removing)";
+const REMOVING = "(SELECT run_id FROM removing)";
+/** Rows deleted at a time. Other connections wait for a step to end, so it has to be short. */
+const STEP = 200;
 /** Reviews can come long after the work, so they do not count as activity. */
 const notReview = (row: string) => `NOT (${row}.kind IN ('approval', 'rejection', 'comment', 'withdrawal') AND json_extract(${row}.payload, '$.review') IS 1)`;
 
@@ -215,12 +227,17 @@ export interface EventView {
   actor: Actor;
   /** Small facts for the list. Text and diffs load when an event is opened. */
   facts: Record<string, unknown>;
+  ord: number;
 }
 
-export interface RunView {
+export interface RunView extends RunHead {
+  events: EventView[];
+}
+
+/** A run without its events, which may be many. */
+export interface RunHead {
   run: RunSummary;
   prompts: PromptView[];
-  events: EventView[];
   commits: Array<{ sha: string; promptId: string; method: LinkMethod; source: Source }>;
   /** Current decisions, by the prompt or event they are about. */
   reviews: Record<string, Standing[]>;
@@ -243,6 +260,8 @@ export class Store {
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
+    // Lets the file shrink after deletions. Only takes effect in a new database.
+    this.db.exec("PRAGMA auto_vacuum = INCREMENTAL");
     // secure_delete overwrites removed rows, so deleting a run really removes its text from disk.
     this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;");
     this.migrate();
@@ -338,8 +357,11 @@ export class Store {
     }));
   }
 
-  isDeleted(runId: string): boolean {
-    return this.get("SELECT 1 FROM deleted_runs WHERE run_id = ?", runId) !== undefined;
+  /** The moment up to which a run's activity is no longer wanted: Infinity if it was deleted, null if it was not. */
+  private unwantedUntil(runId: string): number | null {
+    if (this.get("SELECT 1 FROM removing WHERE run_id = ?", runId)) return Infinity;
+    const row = this.get("SELECT until_ts FROM deleted_runs WHERE run_id = ?", runId);
+    return row ? (row.until_ts === null ? Infinity : Number(row.until_ts)) : null;
   }
 
   sourceSize(path: string): number | null {
@@ -354,9 +376,18 @@ export class Store {
   // --- Writing history ---
 
   /** Appends items to a run. Items already stored are ignored. Returns how many were new. */
-  append(run: RunInfo, items: RecordItem[]): number {
+  append(run: RunInfo, all: RecordItem[]): number {
+    const until = this.unwantedUntil(run.id);
+    const items = until === null ? all : all.filter((item) => item.ts > until);
     const first = items[0];
-    if (!first || this.isDeleted(run.id)) return 0;
+    if (!first) return 0;
+    if (until !== null && !this.get("SELECT 1 FROM runs WHERE id = ?", run.id)) {
+      items.unshift({
+        type: "event", id: stableId("ev", "expired", run.id, until), ts: first.ts, ord: Math.max(0, first.ord - 1), kind: "gap", promptId: null, parentEventId: null,
+        actor: { type: "system", name: "Chikaima", model: null, provider: null }, source: "reported",
+        summary: "Earlier activity was deleted, because it passed the limit you set", payload: { reason: "limit", to: until },
+      });
+    }
     this.sql("INSERT OR IGNORE INTO runs (id, adapter, session_key, cwd, branch, agent_version, started_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
       run.id, run.adapter, run.sessionKey, run.cwd, run.branch, run.agentVersion, first.ts,
     );
@@ -418,21 +449,79 @@ export class Store {
     );
   }
 
-  /** Removes a run and everything attached to it, including its comparison, and remembers not to record that session again. */
-  deleteRun(runId: string): void {
+  /**
+   * Hides a run at once and remembers that it is unwanted. `removalSteps` then deletes it. Without `until`, the
+   * session is never recorded again; with it, only what happens after that moment is.
+   */
+  beginRemoval(runId: string, until: number | null = null): void {
     this.transaction(() => {
       this.sql("DELETE FROM comparisons WHERE id IN (SELECT n.comparison_id FROM comparison_entries n JOIN comparison_events e ON e.entry_id = n.id WHERE e.run_id = ?)").run(runId);
-      this.sql("DELETE FROM runs WHERE id = ?").run(runId);
-      this.sql("INSERT OR IGNORE INTO deleted_runs (run_id) VALUES (?)").run(runId);
+      this.sql("INSERT INTO deleted_runs (run_id, until_ts) VALUES (?, ?) ON CONFLICT(run_id) DO UPDATE SET until_ts = excluded.until_ts").run(runId, until);
+      this.sql("INSERT OR IGNORE INTO removing (run_id) SELECT id FROM runs WHERE id = ?").run(runId);
     });
-    // Without this the deleted text would stay in the write-ahead log for a while.
+  }
+
+  /** Runs whose removal was started, including any the editor closed on. */
+  removals(): string[] {
+    return this.all("SELECT run_id FROM removing").map((row) => String(row.run_id));
+  }
+
+  /** Deletes everything attached to a run, one short transaction per step. Safe to stop and start again. */
+  *removalSteps(runId: string): Generator<void> {
+    const drop = (table: string, amount: number) => Number(this.sql(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE run_id = ? LIMIT ${amount})`).run(runId).changes) > 0;
+    for (const [table, amount] of [["commit_links", STEP], ["usage", STEP * 10], ["events", STEP], ["prompts", STEP]] as const) while (drop(table, amount)) yield;
+    this.transaction(() => {
+      this.sql("DELETE FROM runs WHERE id = ?").run(runId);
+      this.sql("DELETE FROM removing WHERE run_id = ?").run(runId);
+    });
+    yield* this.tidy();
+  }
+
+  /** Makes sure deleted text is gone from the disk: from the search index, the free space and the write-ahead log. */
+  *tidy(): Generator<void> {
+    const changes = () => Number(this.get("SELECT total_changes() AS n")!.n);
+    for (const index of ["prompts_search", "events_search"]) {
+      // Negative: merge everything into one piece, a little at a time. Fewer than two changes means it is done.
+      for (let pages = -STEP; ; pages = STEP) {
+        const before = changes();
+        this.sql(`INSERT INTO ${index}(${index}, rank) VALUES ('merge', ?)`).run(pages);
+        if (changes() - before < 2) break;
+        yield;
+      }
+    }
+    for (let left = Infinity; ; yield) {
+      const free = Number(this.get("PRAGMA freelist_count")!.freelist_count);
+      if (free === 0 || free >= left) break;
+      left = free;
+      this.db.exec("PRAGMA incremental_vacuum(2000)");
+    }
     this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  }
+
+  /** Deletes a run in one go. */
+  deleteRun(runId: string): void {
+    this.beginRemoval(runId);
+    for (const _ of this.removalSteps(runId));
+  }
+
+  /** Bytes in use, without free space that will be used again. */
+  usedBytes(): number {
+    const value = (name: string) => Number(Object.values(this.get(`PRAGMA ${name}`)!)[0]);
+    return (value("page_count") - value("freelist_count")) * value("page_size");
+  }
+
+  /** Runs with their last activity and roughly how much text each holds, oldest first. */
+  runSizes(): Array<{ id: string; title: string; lastAt: number; weight: number }> {
+    return this.runs().reverse().map(({ id, title, lastAt }) => ({
+      id, title, lastAt,
+      weight: Number(this.get("SELECT (SELECT COALESCE(SUM(length(payload) + 300), 0) FROM events WHERE run_id = ?1) + (SELECT COALESCE(SUM(length(text) + 300), 0) FROM prompts WHERE run_id = ?1) AS n", id)!.n),
+    }));
   }
 
   // --- Reading history ---
 
   runs(): RunSummary[] {
-    return this.all("SELECT id FROM runs").map((row) => this.runSummary(String(row.id))!).sort((a, b) => b.lastAt - a.lastAt);
+    return this.all(`SELECT id FROM runs WHERE id NOT IN ${REMOVING}`).map((row) => this.runSummary(String(row.id))!).sort((a, b) => b.lastAt - a.lastAt);
   }
 
   runSummary(runId: string): RunSummary | null {
@@ -445,7 +534,7 @@ export class Store {
         (SELECT ts FROM events e WHERE e.run_id = r.id AND ${notReview("e")} ORDER BY ts DESC LIMIT 1) AS last_event,
         (SELECT MAX(ts) FROM prompts WHERE run_id = r.id) AS last_prompt,
         (SELECT payload FROM events WHERE run_id = r.id AND kind = 'session_cost' ORDER BY ts DESC, ord DESC LIMIT 1) AS cost
-       FROM runs r WHERE r.id = ?`,
+       FROM runs r WHERE r.id = ? AND r.id NOT IN ${REMOVING}`,
       runId,
     );
     if (!row) return null;
@@ -471,6 +560,11 @@ export class Store {
   }
 
   runView(runId: string): RunView | null {
+    const head = this.runHead(runId);
+    return head && { ...head, events: this.runEvents(runId).events };
+  }
+
+  runHead(runId: string): RunHead | null {
     const run = this.runSummary(runId);
     if (!run) return null;
     const usage = new Map(
@@ -493,35 +587,40 @@ export class Store {
       parentKnown: row.parent_event_id === null || row.parent_id !== null,
       ...(usage.get(row.id!) ?? none),
     }));
-    // Gaps that a later import filled in are no longer gaps.
-    const filled = this.intervals().filter((interval) => interval.sessionKey === run.sessionKey);
-    const events = this.all(
-      "SELECT e.*, a.type AS actor_type, a.name AS actor_name, a.model AS actor_model, a.provider AS actor_provider FROM events e JOIN actors a ON a.id = e.actor_id WHERE e.run_id = ? ORDER BY e.ts, e.ord",
-      runId,
-    )
-      .filter((row) => row.kind !== "gap" || !filled.some((interval) => Number(row.ts) <= (interval.to ?? Infinity)))
-      .map((row): EventView => {
-        const facts = JSON.parse(String(row.payload)) as Record<string, unknown>;
-        for (const key of ["text", "output", "diff", "input", "command", "message", "body"]) delete facts[key];
-        return {
-          id: String(row.id),
-          promptId: row.prompt_id as string | null,
-          parentId: row.parent_id as string | null,
-          ts: Number(row.ts),
-          kind: row.kind as EventKind,
-          source: row.source as Source,
-          summary: String(row.summary),
-          actor: actorOf(row),
-          facts,
-        };
-      });
     const commits = this.all("SELECT sha, prompt_id, method, source FROM commit_links WHERE run_id = ?", runId).map((row) => ({
       sha: String(row.sha),
       promptId: String(row.prompt_id),
       method: row.method as LinkMethod,
       source: row.source as Source,
     }));
-    return { run, prompts, events, commits, reviews: standings(prompts, events) };
+    return { run, prompts, commits, reviews: this.reviewsOf(runId, prompts) };
+  }
+
+  private reviewsOf(runId: string, prompts: PromptView[]): Record<string, Standing[]> {
+    const read = (kinds: string, only: string) => this.all(
+      `SELECT e.*, a.type AS actor_type, a.name AS actor_name, a.model AS actor_model, a.provider AS actor_provider FROM events e JOIN actors a ON a.id = e.actor_id
+       WHERE e.run_id = ? AND e.kind IN (${kinds}) ${only} ORDER BY e.ts, e.ord`, runId);
+    const reviews = read("'approval', 'rejection', 'withdrawal'", "AND json_extract(e.payload, '$.review') IS 1").map(eventOf);
+    if (reviews.length === 0) return {};
+    const changes = this.all("SELECT prompt_id, MAX(ts) AS ts FROM events WHERE run_id = ? AND kind = 'file_change' GROUP BY prompt_id", runId);
+    return standings(prompts, reviews, changes.map((row) => ({ promptId: row.prompt_id as string | null, ts: Number(row.ts) })));
+  }
+
+  /** Events in the order they were stored, starting after `after`, so that a page can ask for only what is new. */
+  runEvents(runId: string, after = 0, limit = -1): { events: EventView[]; last: number; more: boolean } {
+    const sessionKey = this.runInfo(runId)?.sessionKey;
+    // Gaps that a later import filled in are no longer gaps.
+    const filled = this.intervals().filter((interval) => interval.sessionKey === sessionKey);
+    const rows = this.all(
+      `SELECT e.*, e.rowid AS position, a.type AS actor_type, a.name AS actor_name, a.model AS actor_model, a.provider AS actor_provider
+       FROM events e JOIN actors a ON a.id = e.actor_id WHERE e.run_id = ? AND e.rowid > ? ORDER BY ${limit < 0 ? "e.ts, e.ord" : "e.rowid"} LIMIT ?`,
+      runId, after, limit,
+    );
+    return {
+      events: rows.filter((row) => row.kind !== "gap" || !filled.some((interval) => Number(row.ts) <= (interval.to ?? Infinity))).map(eventOf),
+      last: rows.reduce((last, row) => Math.max(last, Number(row.position)), after),
+      more: rows.length === limit,
+    };
   }
 
   promptText(runId: string, id: string): string | null {
@@ -724,7 +823,7 @@ export class Store {
 
     const rows: Row[] = [];
     if (searching || (!file && !commit)) {
-      const where: Condition[] = dates("p");
+      const where: Condition[] = [[`p.run_id NOT IN ${REMOVING}`], ...dates("p")];
       if (searching) where.push(["p.rowid IN (SELECT rowid FROM prompts_search WHERE prompts_search MATCH ?)", match]);
       if (file) where.push([`EXISTS (SELECT 1 FROM events x WHERE x.prompt_id = p.id AND ${touches("x")})`, file, file]);
       if (commit) where.push([linked("p.id"), commit]);
@@ -738,6 +837,7 @@ export class Store {
     if (searching || file || commit) {
       const where: Condition[] = [
         [`e.kind NOT IN ${UNINDEXED}`],
+        [`e.run_id NOT IN ${REMOVING}`],
         // A finished shell command repeats the call that ran it.
         ["NOT (e.kind = 'tool_call' AND EXISTS (SELECT 1 FROM events c WHERE c.parent_id = e.id AND c.kind = 'command'))"],
         ...dates("e"),
@@ -788,9 +888,9 @@ export class Store {
   fileHistory(paths: string[], repository: { root: string; path: string } | null): FileHistoryEntry[] {
     const columns = `SELECT e.id, e.kind, e.run_id, e.prompt_id, ${RUN_TITLE} AS run_title, p.title AS prompt_title, e.ts, e.source, e.summary, e.payload, a.name AS actor, a.type AS actor_type, a.model
       FROM events e JOIN runs r ON r.id = e.run_id JOIN actors a ON a.id = e.actor_id LEFT JOIN prompts p ON p.id = e.prompt_id`;
-    const changes = this.all(`${columns} WHERE e.kind IN ('file_change', 'human_edit') AND e.path IN (${paths.map(() => "?").join(", ")})`, ...paths);
+    const changes = this.all(`${columns} WHERE e.run_id NOT IN ${REMOVING} AND e.kind IN ('file_change', 'human_edit') AND e.path IN (${paths.map(() => "?").join(", ")})`, ...paths);
     const commits = !repository ? [] : this.all(
-      `${columns} WHERE e.kind = 'commit' AND COALESCE(json_extract(e.payload, '$.root'), ?1) = ?1
+      `${columns} WHERE e.run_id NOT IN ${REMOVING} AND e.kind = 'commit' AND COALESCE(json_extract(e.payload, '$.root'), ?1) = ?1
          AND EXISTS (SELECT 1 FROM json_each(e.payload, '$.files') f WHERE json_extract(f.value, '$.path') = ?2) ORDER BY e.ts`, repository.root, repository.path);
     const used = new Set<Row>();
     const entries = changes.map((row) => {
@@ -811,7 +911,7 @@ export class Store {
   }
 
   commitPrompts(sha: string): CommitPrompt[] {
-    return this.all("SELECT l.run_id, l.prompt_id, l.event_id, l.source, p.title FROM commit_links l JOIN prompts p ON p.id = l.prompt_id WHERE l.sha = ? ORDER BY p.ts, p.ord", sha).map((row) => ({
+    return this.all(`SELECT l.run_id, l.prompt_id, l.event_id, l.source, p.title FROM commit_links l JOIN prompts p ON p.id = l.prompt_id WHERE l.sha = ? AND l.run_id NOT IN ${REMOVING} ORDER BY p.ts, p.ord`, sha).map((row) => ({
       runId: String(row.run_id),
       promptId: String(row.prompt_id),
       eventId: String(row.event_id),
@@ -827,7 +927,7 @@ export class Store {
   // --- Lookups for linking commits and attributing file changes ---
 
   runInfo(runId: string): RunInfo | null {
-    const row = this.get("SELECT * FROM runs WHERE id = ?", runId);
+    const row = this.get(`SELECT * FROM runs WHERE id = ? AND id NOT IN ${REMOVING}`, runId);
     if (!row) return null;
     return {
       id: runId,
@@ -852,7 +952,7 @@ export class Store {
   }
 
   commandsBetween(from: number, to: number): Array<{ runId: string; promptId: string; command: string; output: string }> {
-    return this.all("SELECT run_id, prompt_id, payload FROM events WHERE kind = 'command' AND prompt_id IS NOT NULL AND ts BETWEEN ? AND ? AND run_id NOT IN (SELECT run_id FROM shared_runs)", from, to).map((row) => {
+    return this.all("SELECT run_id, prompt_id, payload FROM events WHERE kind = 'command' AND prompt_id IS NOT NULL AND ts BETWEEN ? AND ? AND run_id NOT IN (SELECT run_id FROM shared_runs UNION SELECT run_id FROM removing)", from, to).map((row) => {
       const payload = JSON.parse(String(row.payload)) as { command?: string; output?: string };
       return { runId: String(row.run_id), promptId: String(row.prompt_id), command: payload.command ?? "", output: payload.output ?? "" };
     });
@@ -929,5 +1029,22 @@ function actorOf(row: Row): Actor {
     name: String(row.actor_name),
     model: row.actor_model as string | null,
     provider: row.actor_provider as string | null,
+  };
+}
+
+function eventOf(row: Row): EventView {
+  const facts = JSON.parse(String(row.payload)) as Record<string, unknown>;
+  for (const key of ["text", "output", "diff", "input", "command", "message", "body"]) delete facts[key];
+  return {
+    id: String(row.id),
+    promptId: row.prompt_id as string | null,
+    parentId: row.parent_id as string | null,
+    ts: Number(row.ts),
+    kind: row.kind as EventKind,
+    source: row.source as Source,
+    summary: String(row.summary),
+    actor: actorOf(row),
+    facts,
+    ord: Number(row.ord),
   };
 }

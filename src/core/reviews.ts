@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { stableId } from "./ids.ts";
 import type { Store } from "./store.ts";
-import type { Actor, EventKind, Source } from "./types.ts";
+import type { Actor, EventKind } from "./types.ts";
 
 /** What a person can say about a prompt's result, a changed file or a commit. */
 export const DECISIONS = ["approval", "rejection", "comment", "withdrawal"] as const;
@@ -19,16 +19,14 @@ export interface Standing {
 }
 
 interface ReviewedEvent {
-  promptId: string | null;
   ts: number;
   kind: EventKind;
-  source: Source;
   actor: Actor;
   facts: Record<string, unknown>;
 }
 
 /** Each person's current decision on each thing they reviewed. Later decisions replace earlier ones. */
-export function standings(prompts: Array<{ id: string; parentId: string | null }>, events: ReviewedEvent[]): Record<string, Standing[]> {
+export function standings(prompts: Array<{ id: string; parentId: string | null }>, events: ReviewedEvent[], changes: Array<{ promptId: string | null; ts: number }>): Record<string, Standing[]> {
   const targets = new Map<string, Map<string, Standing>>();
   for (const { kind, ts, actor, facts } of events) {
     if (facts.review !== true || typeof facts.target !== "string" || kind === "comment") continue;
@@ -43,10 +41,9 @@ export function standings(prompts: Array<{ id: string; parentId: string | null }
   if (targets.size === 0) return {};
 
   const parents = new Map(prompts.map((prompt) => [prompt.id, prompt.parentId]));
-  for (const event of events) {
-    if (event.kind !== "file_change") continue;
-    for (let id = event.promptId; id; id = parents.get(id) ?? null) {
-      for (const standing of targets.get(id)?.values() ?? []) if (event.ts > standing.ts) standing.outdated = true;
+  for (const change of changes) {
+    for (let id = change.promptId; id; id = parents.get(id) ?? null) {
+      for (const standing of targets.get(id)?.values() ?? []) if (change.ts > standing.ts) standing.outdated = true;
     }
   }
   return Object.fromEntries([...targets].filter(([, people]) => people.size > 0).map(([target, people]) => [target, [...people.values()]]));

@@ -6,7 +6,7 @@ import { stableId } from "./ids.ts";
 import type { Interval, Store } from "./store.ts";
 import type { RecordItem } from "./types.ts";
 
-const CHUNK_BYTES = 512 * 1024;
+const CHUNK_BYTES = 128 * 1024;
 /** An agent that crashed never says it finished, so stop treating a silent run as active after this long. */
 const IDLE_MS = 15 * 60_000;
 
