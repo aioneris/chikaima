@@ -4,6 +4,8 @@ import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlit
 
 import { stableId } from "./ids.ts";
 import { cleanText, cleanValue } from "./redact.ts";
+import { standings, type Standing } from "./reviews.ts";
+import type { Detail, ExportedRun } from "./share.ts";
 import type { CheckResult, ComparisonView, EntryState, EntryView, Rating } from "./comparisons.ts";
 import { excerpt, likeText, matchExpression, searchTerms, type CommitPrompt, type FileHistoryEntry, type SearchHit, type SearchQuery, type SearchResults } from "./search.ts";
 import type { Actor, EventItem, EventKind, LinkMethod, PromptItem, RecordItem, RunInfo, Source, UsageItem } from "./types.ts";
@@ -145,7 +147,20 @@ const MIGRATIONS = [
   CREATE TRIGGER comparison_entries_append_only BEFORE UPDATE ON comparison_entries BEGIN SELECT RAISE(ABORT, 'history is append-only'); END;
   CREATE TRIGGER comparison_events_append_only BEFORE UPDATE ON comparison_events BEGIN SELECT RAISE(ABORT, 'history is append-only'); END;
   `,
+  // Which runs came from someone else's file. Those say what others did, so they are no evidence about work done here.
+  `
+  CREATE TABLE shared_runs (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    shared_by TEXT NOT NULL, exported_at INTEGER NOT NULL, added_at INTEGER NOT NULL,
+    detail TEXT NOT NULL CHECK (detail IN ('full', 'activity'))
+  ) STRICT;
+  `,
 ];
+
+/** Runs that did not work in the project folder itself: comparisons use worktrees, and shared runs happened elsewhere. */
+const ELSEWHERE = "(SELECT run_id FROM comparison_events WHERE run_id IS NOT NULL UNION SELECT run_id FROM shared_runs)";
+/** Reviews can come long after the work, so they do not count as activity. */
+const notReview = (row: string) => `NOT (${row}.kind IN ('approval', 'rejection', 'comment', 'withdrawal') AND json_extract(${row}.payload, '$.review') IS 1)`;
 
 export interface Tokens {
   input: number | null;
@@ -168,6 +183,13 @@ export interface RunSummary extends Tokens {
   /** Whole-session cost as the agent reported it, or null. */
   costUsd: number | null;
   costPartial: boolean;
+  shared: SharedInfo | null;
+}
+
+export interface SharedInfo {
+  by: string;
+  exportedAt: number;
+  detail: Detail;
 }
 
 export interface PromptView extends Tokens {
@@ -200,6 +222,8 @@ export interface RunView {
   prompts: PromptView[];
   events: EventView[];
   commits: Array<{ sha: string; promptId: string; method: LinkMethod; source: Source }>;
+  /** Current decisions, by the prompt or event they are about. */
+  reviews: Record<string, Standing[]>;
 }
 
 export interface Interval {
@@ -245,6 +269,8 @@ export class Store {
       return result;
     } catch (error) {
       this.db.exec("ROLLBACK");
+      // Some of these may just have been undone.
+      this.actors.clear();
       throw error;
     }
   }
@@ -357,7 +383,7 @@ export class Store {
   }
 
   private insertPrompt(runId: string, item: PromptItem): number {
-    const parent = item.parentEventId ? this.get("SELECT prompt_id FROM events WHERE id = ?", item.parentEventId) : undefined;
+    const parent = item.parentEventId ? this.get("SELECT prompt_id FROM events WHERE id = ? AND run_id = ?", item.parentEventId, runId) : undefined;
     return Number(
       this.sql("INSERT OR IGNORE INTO prompts (id, run_id, parent_id, parent_event_id, actor_id, ts, ord, title, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
         item.id, runId, (parent?.prompt_id as string | null | undefined) ?? this.knownPrompt(item.parentPromptId ?? null), item.parentEventId, this.actor(item.actor), item.ts, item.ord,
@@ -416,7 +442,7 @@ export class Store {
         (SELECT COUNT(*) FROM prompts WHERE run_id = r.id) AS prompt_count,
         (SELECT MIN(ts) FROM events WHERE run_id = r.id) AS first_event,
         (SELECT MIN(ts) FROM prompts WHERE run_id = r.id) AS first_prompt,
-        (SELECT MAX(ts) FROM events WHERE run_id = r.id) AS last_event,
+        (SELECT ts FROM events e WHERE e.run_id = r.id AND ${notReview("e")} ORDER BY ts DESC LIMIT 1) AS last_event,
         (SELECT MAX(ts) FROM prompts WHERE run_id = r.id) AS last_prompt,
         (SELECT payload FROM events WHERE run_id = r.id AND kind = 'session_cost' ORDER BY ts DESC, ord DESC LIMIT 1) AS cost
        FROM runs r WHERE r.id = ?`,
@@ -439,6 +465,7 @@ export class Store {
       promptCount: Number(row.prompt_count),
       costUsd: cost?.costUsd ?? null,
       costPartial: cost?.partial ?? false,
+      shared: this.sharedInfo(runId),
       ...tokens(total),
     };
   }
@@ -494,7 +521,7 @@ export class Store {
       method: row.method as LinkMethod,
       source: row.source as Source,
     }));
-    return { run, prompts, events, commits };
+    return { run, prompts, events, commits, reviews: standings(prompts, events) };
   }
 
   promptText(runId: string, id: string): string | null {
@@ -504,6 +531,98 @@ export class Store {
   eventPayload(runId: string, id: string): Record<string, unknown> | null {
     const row = this.get("SELECT payload FROM events WHERE run_id = ? AND id = ?", runId, id);
     return row ? (JSON.parse(String(row.payload)) as Record<string, unknown>) : null;
+  }
+
+  /** What a review can be about, or null if it is not in this run. */
+  reviewTarget(runId: string, id: string): { kind: "prompt" | "file_change" | "commit"; promptId: string | null } | null {
+    if (this.get("SELECT 1 FROM prompts WHERE run_id = ? AND id = ?", runId, id)) return { kind: "prompt", promptId: id };
+    const row = this.get("SELECT kind, prompt_id FROM events WHERE run_id = ? AND id = ? AND kind IN ('file_change', 'commit')", runId, id);
+    return row ? { kind: row.kind as "file_change" | "commit", promptId: row.prompt_id as string | null } : null;
+  }
+
+  // --- Sharing ---
+
+  sharedInfo(runId: string): SharedInfo | null {
+    const row = this.get("SELECT * FROM shared_runs WHERE run_id = ?", runId);
+    return row ? { by: String(row.shared_by), exportedAt: Number(row.exported_at), detail: row.detail as Detail } : null;
+  }
+
+  /** Whether a run worked somewhere other than this project folder. */
+  isElsewhere(runId: string): boolean {
+    return this.isCompared(runId) || this.sharedInfo(runId) !== null;
+  }
+
+  /** Everything recorded about a run, as stored. Prepare it before it leaves this computer. */
+  exportRun(runId: string): ExportedRun | null {
+    const run = this.runInfo(runId);
+    if (!run) return null;
+    const withActor = "a.type AS actor_type, a.name AS actor_name, a.model AS actor_model, a.provider AS actor_provider";
+    const number = (value: SQLInputValue | undefined) => (value === null || value === undefined ? null : Number(value));
+    // A gap that was filled in later is no longer one.
+    const visible = new Set(this.runView(runId)!.events.map((event) => event.id));
+    return {
+      run: { id: runId, adapter: run.adapter, sessionKey: run.sessionKey, branch: run.branch, agentVersion: run.agentVersion, folder: run.cwd },
+      prompts: this.all(`SELECT p.*, ${withActor} FROM prompts p JOIN actors a ON a.id = p.actor_id WHERE p.run_id = ? ORDER BY p.ts, p.ord`, runId).map((row) => ({
+        id: String(row.id), parentId: row.parent_id as string | null, parentEventId: row.parent_event_id as string | null, ts: Number(row.ts), ord: Number(row.ord),
+        actor: actorOf(row), title: String(row.title), text: String(row.text),
+      })),
+      events: this.all(`SELECT e.*, ${withActor} FROM events e JOIN actors a ON a.id = e.actor_id WHERE e.run_id = ? ORDER BY e.ts, e.ord`, runId).filter((row) => visible.has(String(row.id))).map((row) => ({
+        id: String(row.id), promptId: row.prompt_id as string | null, parentId: row.parent_id as string | null, ts: Number(row.ts), ord: Number(row.ord), kind: row.kind as EventKind,
+        source: row.source as Source, actor: actorOf(row), summary: String(row.summary), payload: JSON.parse(String(row.payload)) as Record<string, unknown>,
+      })),
+      usage: this.all("SELECT * FROM usage WHERE run_id = ? ORDER BY ts, id", runId).map((row) => ({
+        id: String(row.id), promptId: row.prompt_id as string | null, ts: Number(row.ts), model: row.model as string | null, inputTokens: number(row.input_tokens), outputTokens: number(row.output_tokens),
+        cacheReadTokens: number(row.cache_read_tokens), cacheWriteTokens: number(row.cache_write_tokens), costUsd: number(row.cost_usd), source: row.source as Source,
+      })),
+      commits: this.all("SELECT * FROM commit_links WHERE run_id = ? ORDER BY sha, prompt_id", runId).map((row) => ({
+        sha: String(row.sha), promptId: String(row.prompt_id), eventId: String(row.event_id), method: row.method as LinkMethod, source: row.source as Source,
+      })),
+    };
+  }
+
+  /** Adds a run from someone's file, or what is new in it. Also undoes an earlier deletion, because the user asked for it. Returns how many entries were new. */
+  addShared(shared: ExportedRun, from: { sharedBy: string; exportedAt: number; detail: Detail }, now: number): number {
+    const { run } = shared;
+    this.sql("DELETE FROM deleted_runs WHERE run_id = ?").run(run.id);
+    const info: RunInfo = { id: run.id, adapter: run.adapter, sessionKey: run.sessionKey, cwd: run.folder, branch: run.branch, agentVersion: run.agentVersion };
+    // Only entries of this same run may be pointed at. The rest of the database is none of the file's business.
+    const own = new Set(this.all("SELECT id FROM prompts WHERE run_id = ?", run.id).map((row) => String(row.id)));
+    const ownEvents = new Set(shared.events.map((event) => event.id));
+    let added = 0;
+    for (const prompt of [...shared.prompts].sort((a, b) => a.ts - b.ts || a.ord - b.ord)) {
+      const parentId = prompt.parentId && own.has(prompt.parentId) ? prompt.parentId : null;
+      added += this.append(info, [{ type: "prompt", ...prompt, text: prompt.text ?? "", parentPromptId: parentId, parentEventId: prompt.parentEventId && ownEvents.has(prompt.parentEventId) ? prompt.parentEventId : null }]);
+      if (this.promptRun(prompt.id) === run.id) own.add(prompt.id);
+    }
+    const within = (promptId: string | null) => (promptId && own.has(promptId) ? promptId : null);
+    added += this.append(info, [
+      ...shared.events.map((event) => ({ type: "event" as const, ...event, promptId: within(event.promptId), parentEventId: event.parentId })),
+      ...shared.usage.map((usage) => ({ type: "usage" as const, ...usage, ord: 0, promptId: within(usage.promptId) })),
+    ]);
+    if (!this.runInfo(run.id)) return 0;
+    for (const link of shared.commits) if (within(link.promptId)) this.linkCommit({ ...link, runId: run.id });
+    this.sql("INSERT INTO shared_runs (run_id, shared_by, exported_at, added_at, detail) VALUES (?, ?, ?, ?, ?) ON CONFLICT(run_id) DO UPDATE SET shared_by = excluded.shared_by, exported_at = excluded.exported_at, added_at = excluded.added_at WHERE excluded.exported_at > exported_at").run(
+      run.id, cleanText(from.sharedBy, 200), from.exportedAt, now, from.detail,
+    );
+    return added;
+  }
+
+  /** Makes room for a fuller copy of a shared run. */
+  dropShared(runId: string): void {
+    this.sql("DELETE FROM runs WHERE id = ? AND id IN (SELECT run_id FROM shared_runs)").run(runId);
+  }
+
+  /** Adds reviews of things that are in the run, and ignores the rest. */
+  appendReviews(runId: string, reviews: ExportedRun["events"]): number {
+    const run = this.runInfo(runId);
+    if (!run) return 0;
+    let added = 0;
+    for (const review of reviews) {
+      const target = typeof review.payload.target === "string" ? this.reviewTarget(runId, review.payload.target) : null;
+      if (!target) continue;
+      added += this.append(run, [{ type: "event", ...review, promptId: target.promptId, parentEventId: target.kind === "prompt" ? null : String(review.payload.target) }]);
+    }
+    return added;
   }
 
   // --- Comparisons ---
@@ -733,7 +852,7 @@ export class Store {
   }
 
   commandsBetween(from: number, to: number): Array<{ runId: string; promptId: string; command: string; output: string }> {
-    return this.all("SELECT run_id, prompt_id, payload FROM events WHERE kind = 'command' AND prompt_id IS NOT NULL AND ts BETWEEN ? AND ?", from, to).map((row) => {
+    return this.all("SELECT run_id, prompt_id, payload FROM events WHERE kind = 'command' AND prompt_id IS NOT NULL AND ts BETWEEN ? AND ? AND run_id NOT IN (SELECT run_id FROM shared_runs)", from, to).map((row) => {
       const payload = JSON.parse(String(row.payload)) as { command?: string; output?: string };
       return { runId: String(row.run_id), promptId: String(row.prompt_id), command: payload.command ?? "", output: payload.output ?? "" };
     });
@@ -741,16 +860,16 @@ export class Store {
 
   fileChangesBetween(from: number, to: number): Array<{ runId: string; promptId: string; path: string }> {
     return this.all(
-      "SELECT DISTINCT run_id, prompt_id, path FROM events WHERE kind = 'file_change' AND prompt_id IS NOT NULL AND path IS NOT NULL AND ts > ? AND ts <= ? AND run_id NOT IN (SELECT run_id FROM comparison_events WHERE run_id IS NOT NULL)", from, to,
+      `SELECT DISTINCT run_id, prompt_id, path FROM events WHERE kind = 'file_change' AND prompt_id IS NOT NULL AND path IS NOT NULL AND ts > ? AND ts <= ? AND run_id NOT IN ${ELSEWHERE}`, from, to,
     ).map((row) => ({ runId: String(row.run_id), promptId: String(row.prompt_id), path: String(row.path) }));
   }
 
   /** Prompts sent by a person that were being worked on at this moment, in the project folder itself. */
   promptsActiveAt(ts: number, slackMs: number): Array<{ runId: string; promptId: string }> {
     return this.all(
-      `SELECT p.run_id, p.id, (SELECT MAX(e.ts) FROM events e WHERE e.prompt_id = p.id) AS last
+      `SELECT p.run_id, p.id, (SELECT MAX(e.ts) FROM events e WHERE e.prompt_id = p.id AND ${notReview("e")}) AS last
        FROM prompts p WHERE p.parent_event_id IS NULL AND p.ts <= ?1
-         AND p.run_id NOT IN (SELECT run_id FROM comparison_events WHERE run_id IS NOT NULL)
+         AND p.run_id NOT IN ${ELSEWHERE}
          AND NOT EXISTS (SELECT 1 FROM prompts n WHERE n.run_id = p.run_id AND n.parent_event_id IS NULL AND n.ts > p.ts AND n.ts <= ?1)`,
       ts,
     ).filter((row) => row.last !== null && Number(row.last) + slackMs >= ts).map((row) => ({ runId: String(row.run_id), promptId: String(row.id) }));
