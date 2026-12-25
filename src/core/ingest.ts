@@ -49,6 +49,12 @@ export class Ingester {
     return this.running;
   }
 
+  /** Reads everything written so far. Unlike `poll`, never settles for a pass that began earlier. */
+  async drain(): Promise<Set<string>> {
+    await this.running?.catch(() => undefined);
+    return this.poll();
+  }
+
   /** Forgets what was read, after recording settings changed for a session. */
   async reset(sessionKey: string): Promise<void> {
     await this.running?.catch(() => undefined);

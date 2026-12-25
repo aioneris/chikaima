@@ -2,6 +2,14 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 
+export interface HeadMove {
+  sha: string;
+  ts: number;
+  previousTs: number;
+  /** False when the commit was brought in, such as by a merge, and so may not have been made here. */
+  made: boolean;
+}
+
 export interface Commit {
   sha: string;
   ts: number;
@@ -35,16 +43,16 @@ export async function gitPath(root: string, name: string): Promise<string> {
  * Commits made in this working copy since a moment, oldest first, with the time of the previous one.
  * Uses git's own HEAD log, so commits made while the editor was closed are found too.
  */
-export async function commitsSince(root: string, since: number): Promise<Array<{ sha: string; ts: number; previousTs: number }>> {
+export async function commitsSince(root: string, since: number): Promise<HeadMove[]> {
   const log = await readFile(await gitPath(root, "logs/HEAD"), "utf8").catch(() => "");
-  const out: Array<{ sha: string; ts: number; previousTs: number }> = [];
+  const out: HeadMove[] = [];
   let previousTs = 0;
   for (const line of log.split("\n")) {
-    const match = /^[0-9a-f]+ ([0-9a-f]+) .*? (\d+) [+-]\d{4}\tcommit\b/.exec(line);
+    const match = /^[0-9a-f]+ ([0-9a-f]+) .*? (\d+) [+-]\d{4}\t(commit|merge|cherry-pick|rebase)\b/.exec(line);
     if (!match) continue;
     const ts = Number(match[2]) * 1000;
-    if (ts >= since) out.push({ sha: match[1]!, ts, previousTs });
-    previousTs = ts;
+    if (ts >= since) out.push({ sha: match[1]!, ts, previousTs, made: match[3] === "commit" });
+    if (match[3] === "commit") previousTs = ts;
   }
   return out;
 }
@@ -64,11 +72,54 @@ export async function readCommit(root: string, sha: string): Promise<Commit | nu
     subject: subject!,
     body: body!.trim(),
     promptIds: (trailer ?? "").split(",").map((id) => id.trim()).filter(Boolean),
-    files: numstat.split("\0").filter(Boolean).map((line) => {
-      const [additions, deletions, ...path] = line.replace(/^\n/, "").split("\t");
-      return { path: path.join("\t"), additions: additions === "-" ? null : Number(additions), deletions: deletions === "-" ? null : Number(deletions) };
-    }),
+    files: parseNumstat(numstat),
   };
+}
+
+export async function addWorktree(root: string, folder: string, base: string): Promise<void> {
+  await git(root, ["worktree", "add", "--detach", folder, base]);
+}
+
+export async function removeWorktree(root: string, folder: string): Promise<void> {
+  await git(root, ["worktree", "remove", "--force", folder]).catch(() => undefined);
+  await git(root, ["worktree", "prune"]);
+}
+
+/**
+ * Saves everything in a worktree that git does not ignore as one commit on top of `base`, under a ref of its own.
+ * It is not on any branch, so it does not show up in the project's normal history.
+ */
+export async function saveSnapshot(worktree: string, base: string, ref: string, message: string): Promise<void> {
+  await git(worktree, ["add", "--all"]);
+  const tree = (await git(worktree, ["write-tree"])).trim();
+  const identity = ["-c", "user.name=Chikaima", "-c", "user.email=chikaima@localhost", "-c", "commit.gpgsign=false"];
+  const sha = (await git(worktree, [...identity, "commit-tree", tree, "-p", base, "-F", "-"], message)).trim();
+  await git(worktree, ["update-ref", ref, sha]);
+}
+
+export async function snapshotFiles(root: string, base: string, ref: string): Promise<Commit["files"]> {
+  return parseNumstat(await git(root, ["diff", "--numstat", "--no-renames", "-z", base, ref]));
+}
+
+/** Null when the file does not exist there. */
+export function fileAt(root: string, ref: string, path: string): Promise<string | null> {
+  return git(root, ["show", `${ref}:${path}`]).catch(() => null);
+}
+
+export async function deleteRefs(root: string, prefix: string): Promise<void> {
+  const refs = (await git(root, ["for-each-ref", "--format=%(refname)", prefix])).split("\n").filter(Boolean);
+  for (const ref of refs) await git(root, ["update-ref", "-d", ref]);
+}
+
+export async function hasUncommittedChanges(root: string): Promise<boolean> {
+  return (await git(root, ["status", "--porcelain"])).trim() !== "";
+}
+
+function parseNumstat(text: string): Commit["files"] {
+  return text.split("\0").filter(Boolean).map((line) => {
+    const [additions, deletions, ...path] = line.replace(/^\n/, "").split("\t");
+    return { path: path.join("\t"), additions: additions === "-" ? null : Number(additions), deletions: deletions === "-" ? null : Number(deletions) };
+  });
 }
 
 export async function recentCommits(root: string, limit: number): Promise<Array<Pick<Commit, "sha" | "ts" | "author" | "subject">>> {

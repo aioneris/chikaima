@@ -38,7 +38,7 @@ export class CommitLinker {
     const intervals = this.store.intervals();
     if (intervals.length === 0) return changed;
     const since = Math.min(...intervals.map((interval) => interval.from));
-    for (const { sha, ts, previousTs } of await commitsSince(root, since)) {
+    for (const { sha, ts, previousTs, made } of await commitsSince(root, since)) {
       if (this.unmatched.has(sha) || this.store.isLinked(sha)) continue;
       let commit = this.details.get(sha);
       if (!commit) {
@@ -46,7 +46,7 @@ export class CommitLinker {
         if (!read) continue;
         this.details.set(sha, (commit = read));
       }
-      const match = this.match(root, commit, ts, previousTs, now - ts >= SETTLE_MS);
+      const match = this.match(root, commit, ts, previousTs, made, now - ts >= SETTLE_MS);
       if (!match) {
         if (now - ts > GIVE_UP_MS) this.unmatched.add(sha);
         continue;
@@ -80,12 +80,15 @@ export class CommitLinker {
     return changed;
   }
 
-  private match(root: string, commit: Commit, ts: number, previousTs: number, settled: boolean): Match | null {
+  private match(root: string, commit: Commit, ts: number, previousTs: number, made: boolean, settled: boolean): Match | null {
     const named = commit.promptIds.flatMap((promptId) => {
       const runId = this.store.promptRun(promptId);
       return runId ? [{ runId, promptId }] : [];
     });
     if (named.length > 0) return { method: "trailer", source: "reported", prompts: named };
+
+    // Weaker evidence is about commits made here, not ones brought in from elsewhere.
+    if (!made) return null;
 
     // git prints "[branch abc1234] subject" after a commit. Commit times are in whole seconds.
     const printed = this.store.commandsBetween(ts - 60_000, ts + 10 * 60_000).filter(({ command, output }) => {

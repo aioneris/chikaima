@@ -4,6 +4,7 @@ import { DatabaseSync, type SQLInputValue, type StatementSync } from "node:sqlit
 
 import { stableId } from "./ids.ts";
 import { cleanText, cleanValue } from "./redact.ts";
+import type { CheckResult, ComparisonView, EntryState, EntryView, Rating } from "./comparisons.ts";
 import { excerpt, likeText, matchExpression, searchTerms, type CommitPrompt, type FileHistoryEntry, type SearchHit, type SearchQuery, type SearchResults } from "./search.ts";
 import type { Actor, EventItem, EventKind, LinkMethod, PromptItem, RecordItem, RunInfo, Source, UsageItem } from "./types.ts";
 
@@ -118,6 +119,31 @@ const MIGRATIONS = [
   INSERT INTO events_search(rowid, text) SELECT e.rowid, ${indexed("e")} FROM events e WHERE e.kind NOT IN ${UNINDEXED};
   CREATE INDEX events_kind ON events(kind, ts);
   CREATE INDEX events_parent ON events(parent_id) WHERE parent_id IS NOT NULL;
+  `,
+  // Like runs, comparisons are a log: the current state is worked out from the events.
+  `
+  CREATE TABLE comparisons (
+    id TEXT PRIMARY KEY, root TEXT NOT NULL, base_sha TEXT NOT NULL, task TEXT NOT NULL, created_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE TABLE comparison_entries (
+    id TEXT PRIMARY KEY,
+    comparison_id TEXT NOT NULL REFERENCES comparisons(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL, adapter TEXT NOT NULL, name TEXT NOT NULL, model TEXT
+  ) STRICT;
+  CREATE INDEX comparison_entries_comparison ON comparison_entries(comparison_id, position);
+  CREATE TABLE comparison_events (
+    seq INTEGER PRIMARY KEY,
+    entry_id TEXT NOT NULL REFERENCES comparison_entries(id) ON DELETE CASCADE,
+    ts INTEGER NOT NULL, kind TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('reported', 'estimated', 'inferred', 'human-entered')),
+    -- Not a foreign key: it is known before the run's first event has been read.
+    run_id TEXT, payload TEXT NOT NULL
+  ) STRICT;
+  CREATE INDEX comparison_events_entry ON comparison_events(entry_id, seq);
+  CREATE INDEX comparison_events_run ON comparison_events(run_id) WHERE run_id IS NOT NULL;
+  CREATE TRIGGER comparisons_append_only BEFORE UPDATE ON comparisons BEGIN SELECT RAISE(ABORT, 'history is append-only'); END;
+  CREATE TRIGGER comparison_entries_append_only BEFORE UPDATE ON comparison_entries BEGIN SELECT RAISE(ABORT, 'history is append-only'); END;
+  CREATE TRIGGER comparison_events_append_only BEFORE UPDATE ON comparison_events BEGIN SELECT RAISE(ABORT, 'history is append-only'); END;
   `,
 ];
 
@@ -264,6 +290,20 @@ export class Store {
     });
   }
 
+  /** Records one session from now on, whether or not recording is on in general. */
+  recordSession(sessionKey: string, from: number): void {
+    this.sql("INSERT INTO recording (session_key, from_ts) VALUES (?, ?)").run(sessionKey, from);
+  }
+
+  endSession(sessionKey: string, now: number): void {
+    this.sql("UPDATE recording SET to_ts = ? WHERE session_key = ? AND to_ts IS NULL").run(now, sessionKey);
+  }
+
+  /** Closes sessions left open when the editor quit during a comparison. */
+  endAllSessions(now: number): void {
+    this.sql("UPDATE recording SET to_ts = ? WHERE session_key IS NOT NULL AND to_ts IS NULL").run(now);
+  }
+
   intervals(): Interval[] {
     return this.all("SELECT session_key, from_ts, to_ts FROM recording").map((row) => ({
       sessionKey: row.session_key as string | null,
@@ -320,7 +360,7 @@ export class Store {
     const parent = item.parentEventId ? this.get("SELECT prompt_id FROM events WHERE id = ?", item.parentEventId) : undefined;
     return Number(
       this.sql("INSERT OR IGNORE INTO prompts (id, run_id, parent_id, parent_event_id, actor_id, ts, ord, title, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
-        item.id, runId, (parent?.prompt_id as string | null | undefined) ?? null, item.parentEventId, this.actor(item.actor), item.ts, item.ord,
+        item.id, runId, (parent?.prompt_id as string | null | undefined) ?? this.knownPrompt(item.parentPromptId ?? null), item.parentEventId, this.actor(item.actor), item.ts, item.ord,
         cleanText(item.title, 300), cleanText(item.text, PROMPT_LIMIT),
       ).changes,
     );
@@ -352,9 +392,10 @@ export class Store {
     );
   }
 
-  /** Removes a run and everything attached to it, and remembers not to record that session again. */
+  /** Removes a run and everything attached to it, including its comparison, and remembers not to record that session again. */
   deleteRun(runId: string): void {
     this.transaction(() => {
+      this.sql("DELETE FROM comparisons WHERE id IN (SELECT n.comparison_id FROM comparison_entries n JOIN comparison_events e ON e.entry_id = n.id WHERE e.run_id = ?)").run(runId);
       this.sql("DELETE FROM runs WHERE id = ?").run(runId);
       this.sql("INSERT OR IGNORE INTO deleted_runs (run_id) VALUES (?)").run(runId);
     });
@@ -463,6 +504,78 @@ export class Store {
   eventPayload(runId: string, id: string): Record<string, unknown> | null {
     const row = this.get("SELECT payload FROM events WHERE run_id = ? AND id = ?", runId, id);
     return row ? (JSON.parse(String(row.payload)) as Record<string, unknown>) : null;
+  }
+
+  // --- Comparisons ---
+
+  createComparison(comparison: { id: string; root: string; base: string; task: string; entries: Array<{ adapter: string; name: string; model: string | null }> }): string[] {
+    return this.transaction(() => {
+      this.sql("INSERT INTO comparisons (id, root, base_sha, task, created_at) VALUES (?, ?, ?, ?, ?)").run(comparison.id, comparison.root, comparison.base, cleanText(comparison.task, PROMPT_LIMIT), Date.now());
+      return comparison.entries.map((entry, position) => {
+        const id = `${comparison.id}_${position + 1}`;
+        this.sql("INSERT INTO comparison_entries (id, comparison_id, position, adapter, name, model) VALUES (?, ?, ?, ?, ?, ?)").run(id, comparison.id, position, entry.adapter, entry.name, entry.model);
+        return id;
+      });
+    });
+  }
+
+  noteComparison(entryId: string, event: { kind: string; source: Source; payload: Record<string, unknown>; runId?: string | null }): void {
+    this.sql("INSERT INTO comparison_events (entry_id, ts, kind, source, run_id, payload) VALUES (?, ?, ?, ?, ?, ?)").run(
+      entryId, Date.now(), event.kind, event.source, event.runId ?? null, JSON.stringify(cleanValue(event.payload, TEXT_LIMIT)),
+    );
+  }
+
+  /** Whether a run was one side of a comparison, and so worked in a separate worktree. */
+  isCompared(runId: string): boolean {
+    return this.get("SELECT 1 FROM comparison_events WHERE run_id = ?", runId) !== undefined;
+  }
+
+  comparisonOfRun(runId: string): string | null {
+    return (this.get("SELECT n.comparison_id FROM comparison_entries n JOIN comparison_events e ON e.entry_id = n.id WHERE e.run_id = ? LIMIT 1", runId)?.comparison_id as string | undefined) ?? null;
+  }
+
+  comparisons(isRunning: (id: string) => boolean): ComparisonView[] {
+    return this.all("SELECT id FROM comparisons ORDER BY created_at DESC, id").map((row) => this.comparison(String(row.id), isRunning(String(row.id)))!);
+  }
+
+  comparison(id: string, running: boolean): ComparisonView | null {
+    const row = this.get("SELECT * FROM comparisons WHERE id = ?", id);
+    if (!row) return null;
+    return {
+      id, root: String(row.root), base: String(row.base_sha), task: String(row.task), createdAt: Number(row.created_at), running,
+      entries: this.all("SELECT * FROM comparison_entries WHERE comparison_id = ? ORDER BY position", id).map((entry) => this.comparisonEntry(entry, running)),
+    };
+  }
+
+  private comparisonEntry(row: Row, running: boolean): EntryView {
+    const states: Record<string, EntryState> = { setup: "setup", started: "working", finished: "working", checking: "checking", done: "done", failed: "failed", cancelled: "cancelled" };
+    const view: EntryView = {
+      id: String(row.id), position: Number(row.position), adapter: String(row.adapter), name: String(row.name), requestedModel: row.model as string | null, models: [],
+      state: "waiting", runId: null, startedAt: null, durationMs: null, costUsd: null, denied: null, message: null, error: null, ref: null, files: null, checks: [], rating: null,
+      input: null, output: null, cacheRead: null, cacheWrite: null,
+    };
+    for (const event of this.all("SELECT ts, kind, run_id, payload FROM comparison_events WHERE entry_id = ? ORDER BY seq", row.id!)) {
+      const kind = String(event.kind);
+      const payload = JSON.parse(String(event.payload)) as Record<string, unknown>;
+      // Cancelling applies to every entry, but does not undo one that had already ended.
+      if (kind !== "cancelled" || (view.state !== "done" && view.state !== "failed")) view.state = states[kind] ?? view.state;
+      if (kind === "started") view.startedAt = Number(event.ts);
+      else if (kind === "session") view.runId = String(event.run_id);
+      else if (kind === "check") view.checks.push(payload as unknown as CheckResult);
+      else if (kind === "rating") view.rating = payload as unknown as Rating;
+      else if (kind === "finished" || kind === "result" || kind === "failed") {
+        for (const key of ["durationMs", "costUsd", "denied", "message", "error", "ref", "files"] as const) if (key in payload) Object.assign(view, { [key]: payload[key] });
+      }
+    }
+    if (!running && !["done", "failed", "cancelled"].includes(view.state)) view.state = "interrupted";
+    const run = view.runId ? this.runSummary(view.runId) : null;
+    if (!run) return { ...view, runId: null };
+    return { ...view, models: run.models, input: run.input, output: run.output, cacheRead: run.cacheRead, cacheWrite: run.cacheWrite };
+  }
+
+  deleteComparison(id: string): void {
+    this.sql("DELETE FROM comparisons WHERE id = ?").run(id);
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   }
 
   // --- Search, file history and commit lookup ---
@@ -628,15 +741,16 @@ export class Store {
 
   fileChangesBetween(from: number, to: number): Array<{ runId: string; promptId: string; path: string }> {
     return this.all(
-      "SELECT DISTINCT run_id, prompt_id, path FROM events WHERE kind = 'file_change' AND prompt_id IS NOT NULL AND path IS NOT NULL AND ts > ? AND ts <= ?", from, to,
+      "SELECT DISTINCT run_id, prompt_id, path FROM events WHERE kind = 'file_change' AND prompt_id IS NOT NULL AND path IS NOT NULL AND ts > ? AND ts <= ? AND run_id NOT IN (SELECT run_id FROM comparison_events WHERE run_id IS NOT NULL)", from, to,
     ).map((row) => ({ runId: String(row.run_id), promptId: String(row.prompt_id), path: String(row.path) }));
   }
 
-  /** Prompts sent by a person that were being worked on at this moment. */
+  /** Prompts sent by a person that were being worked on at this moment, in the project folder itself. */
   promptsActiveAt(ts: number, slackMs: number): Array<{ runId: string; promptId: string }> {
     return this.all(
       `SELECT p.run_id, p.id, (SELECT MAX(e.ts) FROM events e WHERE e.prompt_id = p.id) AS last
        FROM prompts p WHERE p.parent_event_id IS NULL AND p.ts <= ?1
+         AND p.run_id NOT IN (SELECT run_id FROM comparison_events WHERE run_id IS NOT NULL)
          AND NOT EXISTS (SELECT 1 FROM prompts n WHERE n.run_id = p.run_id AND n.parent_event_id IS NULL AND n.ts > p.ts AND n.ts <= ?1)`,
       ts,
     ).filter((row) => row.last !== null && Number(row.last) + slackMs >= ts).map((row) => ({ runId: String(row.run_id), promptId: String(row.id) }));
