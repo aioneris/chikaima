@@ -234,7 +234,7 @@
     "build": "esbuild src/extension.ts src/worker.ts --bundle --platform=node --target=node22 --format=cjs --external:vscode --outdir=dist --out-extension:.js=.cjs",
     "watch": "npm run build -- --sourcemap --watch",
     "test:editor": "npm run build && node test/editor/run.ts",
-    "package": "npm run build -- --minify && npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository"
+    "package": "npm run build -- --minify && npx --yes @vscode/vsce@4.1.1 package --no-dependencies --allow-missing-repository"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
