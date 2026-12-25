@@ -35,10 +35,14 @@ export function redactText(text: string): string {
     .replace(ENV, "$1[REDACTED:secret]");
 }
 
+const SHORTENED = /\n\[Chikaima: \d+ more characters were not stored\]$/;
+
 /** Redacts, then shortens. The order matters: cutting first could leave half a key that no pattern matches. */
 export function cleanText(text: string, limit: number): string {
   const safe = redactText(text);
   if (safe.length <= limit) return safe;
+  // Shared runs were shortened when first recorded, and must not be cut a second time.
+  if (safe.length - (SHORTENED.exec(safe)?.[0].length ?? 0) <= limit) return safe;
   return `${safe.slice(0, limit)}\n[Chikaima: ${safe.length - limit} more characters were not stored]`;
 }
 
