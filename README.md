@@ -13,6 +13,9 @@ Chikaima does not write code. It records the agents you already use. This versio
 
 | Command | What it does |
 | --- | --- |
+| Search History | Finds words in prompts, replies, commands, output, diffs and commit messages. Filters by file, commit, person or agent, model and date |
+| Show Agent History of File | Lists every recorded change to a file, with its prompt, agent and commit. Also in the Explorer's right-click menu |
+| Find Run for Commit | Opens the prompt behind a commit. Accepts a SHA, tag or branch |
 | Import Past Session | Adds a session from before you started recording |
 | Run Checks | Runs the commands in `chikaima.checks` and attaches the results to a run |
 | Install Commit Hook | Adds a `Prompt-Id` line to commits made while an agent works, so they link exactly |
@@ -25,6 +28,12 @@ Chikaima does not write code. It records the agents you already use. This versio
   { "name": "Types", "kind": "build", "command": "npm run check" }
 ]
 ```
+
+### Searching
+
+Every word must appear, in any order. A word also matches longer ones that start with it, so `greet` finds
+`greeting`. Use quotes to keep words together: `"exit code 1"`. With words, the file and commit filters narrow the
+search to the prompts behind that file or commit. Without words, they list the changes themselves.
 
 ## Where values come from
 
@@ -43,6 +52,8 @@ Anything unknown is shown as unknown.
 - A test hidden behind a pipe, such as `npm test | tail`, is marked unclear, because its exit status proves nothing.
 - Changes made by shell commands are noticed on disk while VS Code is open. They have no diff.
 - An edit saved in the editor counts as yours, although a formatter could have made it.
+- Search and file history cover the current project only. File history does not follow renames.
+- Very long output is shortened when it is saved, and only the saved part can be searched.
 - The agent's hidden reasoning is not stored.
 
 ## Privacy
