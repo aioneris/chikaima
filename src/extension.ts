@@ -18,6 +18,7 @@ import { ComparisonsView } from "./ui/comparisons.ts";
 import { FileHistoryPanels } from "./ui/fileHistory.ts";
 import { describeRun, RunsView } from "./ui/runs.ts";
 import { SearchPanel } from "./ui/search.ts";
+import { describeImport, Sharing } from "./ui/sharing.ts";
 import { registerSnapshots } from "./ui/snapshots.ts";
 import { TimelinePanels } from "./ui/timeline.ts";
 
@@ -34,11 +35,12 @@ export async function activate(context: vscode.ExtensionContext) {
     comparisons.refresh();
   });
   const comparisonsView: ComparisonsView = new ComparisonsView(() => store.comparisons((id) => comparer.isRunning(id)));
-  const comparisons: ComparePanels = new ComparePanels(store, comparer, context.extensionUri, () => pickRepository(), localHuman());
+  const comparisons: ComparePanels = new ComparePanels(store, comparer, context.extensionUri, () => pickRepository(), localHuman);
   const runsView = new RunsView(store);
-  const panels = new TimelinePanels(store, context.extensionUri);
+  const panels = new TimelinePanels(store, context.extensionUri, () => search.refresh());
+  const sharing = new Sharing(store, () => recorder.repositories(), (context.extension.packageJSON as { version: string }).version);
   const openRun = (runId: string, id: string) => panels.open(runId, id);
-  const search = new SearchPanel(store, context.extensionUri, openRun);
+  const search: SearchPanel = new SearchPanel(store, context.extensionUri, openRun);
   const files = new FileHistoryPanels(store, context.extensionUri, () => recorder.repositories(), openRun);
   const status = vscode.window.createStatusBarItem("chikaima.status", vscode.StatusBarAlignment.Right, 90);
   status.name = "Chikaima recording";
@@ -92,7 +94,7 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     log,
     status,
-    vscode.window.createTreeView("chikaima.runs", { treeDataProvider: runsView }),
+    vscode.window.createTreeView("chikaima.runs", { treeDataProvider: runsView, canSelectMany: true }),
     recorder.onDidChange((runs) => {
       runsView.refresh();
       panels.update(runs);
@@ -115,7 +117,7 @@ export async function activate(context: vscode.ExtensionContext) {
       const comparison = store.comparisonOfRun(summary.id);
       const answer = await vscode.window.showWarningMessage(
         `Delete “${summary.title}”?`,
-        { modal: true, detail: `This permanently deletes the run and everything recorded with it${comparison ? ", including the comparison it was part of and that comparison's saved results" : ""}. If the session continues, Chikaima will not record it again. The agent's own logs are not touched.` },
+        { modal: true, detail: summary.shared ? "This permanently deletes your copy of this shared run, and any reviews you added to it. The original is not touched." : `This permanently deletes the run and everything recorded with it${comparison ? ", including the comparison it was part of and that comparison's saved results" : ""}. If the session continues, Chikaima will not record it again. The agent's own logs are not touched.` },
         "Delete",
       );
       if (answer !== "Delete") return;
@@ -163,8 +165,30 @@ export async function activate(context: vscode.ExtensionContext) {
       refresh();
       panels.open(parser.run.id);
     }),
+    command("exportRuns", async (run?: { id: string }, selected?: Array<{ id: string }>) => {
+      let chosen = selected?.length ? selected : run ? [run] : undefined;
+      if (!chosen) {
+        const runs = store.runs();
+        if (runs.length === 0) return void vscode.window.showInformationMessage("There are no recorded runs to export yet.");
+        chosen = await vscode.window.showQuickPick(runs.map((entry) => ({ label: entry.title, description: describeRun(entry), id: entry.id })), { placeHolder: "Choose the runs to export", canPickMany: true });
+      }
+      if (chosen?.length) await sharing.export(chosen.map((entry) => entry.id));
+    }),
+    command("openShared", async (uri?: vscode.Uri) => {
+      const result = await sharing.import(uri);
+      if (!result) return;
+      const changed = [...result.added, ...result.updated, ...result.reviewed];
+      refresh();
+      panels.update(new Set(changed));
+      search.refresh();
+      files.refresh();
+      void vscode.window.showInformationMessage(describeImport(result));
+      const only = changed.length === 1 ? changed[0] : result.unchanged.length === 1 && changed.length === 0 ? result.unchanged[0] : undefined;
+      if (only) panels.open(only);
+    }),
     command("runChecks", async (run?: { id: string }) => {
       const id = await pickRun(run, "Choose the run to attach results to");
+      if (id && store.sharedInfo(id)) return void vscode.window.showInformationMessage("Checks test the files in this folder, so their results can't be attached to a run that happened on someone else's computer.");
       const folder = vscode.workspace.workspaceFolders?.find((entry) => entry.uri.scheme === "file");
       if (!id || !folder) return;
       const checks = vscode.workspace.getConfiguration("chikaima", folder.uri).get<Check[]>("checks", []);
@@ -228,7 +252,7 @@ export async function activate(context: vscode.ExtensionContext) {
         if (answer === "Start Recording") await start();
       });
   }
-  return { store, recorder, comparer, comparisons };
+  return { store, recorder, comparer, comparisons, sharing };
 }
 
 async function resolveAny(repositories: string[], name: string): Promise<string | null> {

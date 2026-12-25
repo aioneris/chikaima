@@ -29,7 +29,7 @@ async function until(what, check, ms = 10_000) {
 
 exports.run = async () => {
   const extension = vscode.extensions.getExtension("chikaima.chikaima");
-  const { store, comparer, comparisons } = await extension.activate();
+  const { store, comparer, comparisons, sharing } = await extension.activate();
   assert.equal(store.isRecording(), false, "recording must wait for consent");
   await vscode.commands.executeCommand("chikaima.startRecording");
   assert.equal(store.isRecording(), true);
@@ -113,6 +113,23 @@ exports.run = async () => {
   await until("the comparison page", () => tabs().some((label) => label.startsWith("Compare: Write")));
   assert.equal(fs.existsSync(path.join(project, "answer.txt")), false);
   step("two agents are compared side by side");
+  const target = path.join(process.env.CLAUDE_CONFIG_DIR, "out.chikaima.json");
+  await sharing.write([run.id], { format: "chikaima", detail: "full" }, target);
+  const text = fs.readFileSync(target, "utf8");
+  assert.equal(text.includes(project), false, "no absolute project paths");
+  const same = await sharing.import(vscode.Uri.file(target), false);
+  assert.deepEqual(same.unchanged, [run.id], "a run recorded here is not replaced by a file");
+  const theirs = JSON.parse(text);
+  theirs.sharedBy = "bea";
+  theirs.runs[0].run.id = "run_from_bea";
+  const rename = (value) => JSON.parse(JSON.stringify(value).replace(/"((?:pr|ev|us)_[0-9a-f]{24})"/g, '"$1_bea"'));
+  theirs.runs[0] = rename(theirs.runs[0]);
+  fs.writeFileSync(target, JSON.stringify(theirs));
+  assert.deepEqual((await sharing.import(vscode.Uri.file(target), false)).added, ["run_from_bea"]);
+  assert.equal(store.runSummary("run_from_bea").shared.by, "bea");
+  assert.ok(store.fileHistory([file], null).some((entry) => entry.runId === "run_from_bea"), "shared changes appear in file history");
+  await vscode.commands.executeCommand("chikaima.openRun", { id: "run_from_bea" });
+  step("runs are exported and opened from a file");
   if (process.env.CHIKAIMA_PAUSE_MS) await new Promise((done) => setTimeout(done, Number(process.env.CHIKAIMA_PAUSE_MS)));
 
   await vscode.commands.executeCommand("chikaima.pauseRecording");

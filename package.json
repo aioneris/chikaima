@@ -2,7 +2,7 @@
   "name": "chikaima",
   "displayName": "Chikaima",
   "description": "A traceable, comparable record of what AI coding agents do in your project.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "chikaima",
   "private": true,
   "license": "MIT",
@@ -41,6 +41,8 @@
       { "command": "chikaima.deleteComparison", "title": "Delete Comparison…", "category": "Chikaima", "icon": "$(trash)" },
       { "command": "chikaima.importSession", "title": "Import Past Session…", "category": "Chikaima", "icon": "$(cloud-download)" },
       { "command": "chikaima.runChecks", "title": "Run Checks", "category": "Chikaima", "icon": "$(beaker)" },
+      { "command": "chikaima.exportRuns", "title": "Export Runs…", "category": "Chikaima", "icon": "$(export)" },
+      { "command": "chikaima.openShared", "title": "Open Shared Runs…", "category": "Chikaima", "icon": "$(folder-opened)" },
       { "command": "chikaima.deleteRun", "title": "Delete Run…", "category": "Chikaima", "icon": "$(trash)" },
       { "command": "chikaima.installHook", "title": "Install Commit Hook…", "category": "Chikaima" },
       { "command": "chikaima.removeHook", "title": "Remove Commit Hook", "category": "Chikaima" }
@@ -98,11 +100,14 @@
         { "command": "chikaima.search", "when": "view == chikaima.runs && chikaima.ready", "group": "navigation@2" },
         { "command": "chikaima.findCommit", "when": "view == chikaima.runs && chikaima.ready", "group": "navigation@3" },
         { "command": "chikaima.importSession", "when": "view == chikaima.runs && chikaima.ready", "group": "1_history@3" },
+        { "command": "chikaima.openShared", "when": "view == chikaima.runs && chikaima.ready", "group": "2_share@1" },
+        { "command": "chikaima.exportRuns", "when": "view == chikaima.runs && chikaima.ready", "group": "2_share@2" },
         { "command": "chikaima.compare", "when": "view == chikaima.comparisons && chikaima.ready", "group": "navigation@1" }
       ],
       "view/item/context": [
-        { "command": "chikaima.runChecks", "when": "view == chikaima.runs && viewItem == run", "group": "inline@1" },
-        { "command": "chikaima.deleteRun", "when": "view == chikaima.runs && viewItem == run", "group": "z_delete@1" },
+        { "command": "chikaima.runChecks", "when": "view == chikaima.runs && viewItem == run && !listMultiSelection", "group": "inline@1" },
+        { "command": "chikaima.exportRuns", "when": "view == chikaima.runs && (viewItem == run || viewItem == sharedRun)", "group": "2_share@1" },
+        { "command": "chikaima.deleteRun", "when": "view == chikaima.runs && (viewItem == run || viewItem == sharedRun) && !listMultiSelection", "group": "z_delete@1" },
         { "command": "chikaima.deleteComparison", "when": "view == chikaima.comparisons && viewItem == comparison", "group": "z_delete@1" }
       ],
       "commandPalette": [
@@ -114,6 +119,8 @@
         { "command": "chikaima.openRun", "when": "chikaima.ready" },
         { "command": "chikaima.importSession", "when": "chikaima.ready" },
         { "command": "chikaima.runChecks", "when": "chikaima.ready" },
+        { "command": "chikaima.exportRuns", "when": "chikaima.ready" },
+        { "command": "chikaima.openShared", "when": "chikaima.ready" },
         { "command": "chikaima.deleteRun", "when": "chikaima.ready" },
         { "command": "chikaima.installHook", "when": "chikaima.ready" },
         { "command": "chikaima.removeHook", "when": "chikaima.ready" },
@@ -122,7 +129,8 @@
         { "command": "chikaima.deleteComparison", "when": "false" }
       ],
       "explorer/context": [
-        { "command": "chikaima.fileHistory", "when": "resourceScheme == file && chikaima.ready && !explorerResourceIsFolder", "group": "4_timeline@9" }
+        { "command": "chikaima.fileHistory", "when": "resourceScheme == file && chikaima.ready && !explorerResourceIsFolder", "group": "4_timeline@9" },
+        { "command": "chikaima.openShared", "when": "resourceFilename =~ /\\.chikaima\\.json$/ && resourceScheme == file && chikaima.ready", "group": "navigation@9" }
       ],
       "editor/title/context": [
         { "command": "chikaima.fileHistory", "when": "resourceScheme == file && chikaima.ready", "group": "4_timeline@9" }
@@ -178,6 +186,12 @@
           "default": [],
           "scope": "window",
           "description": "Extra regular expressions that identify build, lint and type-check commands an agent runs."
+        },
+        "chikaima.name": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Your name in the history, on reviews and on files you export. Leave empty to use your computer user name."
         },
         "chikaima.worktreeSetup": {
           "type": "string",
