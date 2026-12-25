@@ -26,20 +26,19 @@ const CHECK_TIMEOUT_MS = 15 * 60_000;
 const DISK: Actor = { type: "system", name: "Unknown (seen on disk)", model: null, provider: null };
 
 export function localHuman(): Actor {
-  let name = "You";
+  let name = vscode.workspace.getConfiguration("chikaima").get<string>("name", "").trim();
   try {
-    name = userInfo().username || name;
+    name ||= userInfo().username;
   } catch {
     // Some containers have no user entry.
   }
-  return { type: "human", name, model: null, provider: null };
+  return { type: "human", name: name || "You", model: null, provider: null };
 }
 
 export class Recorder implements vscode.Disposable {
   private readonly changes = new vscode.EventEmitter<Set<string>>();
   readonly onDidChange = this.changes.event;
   private readonly disposables: vscode.Disposable[] = [this.changes];
-  private readonly human = localHuman();
   private readonly ingester: Ingester;
   private readonly linker: CommitLinker;
   private readonly roots = new Map<string, string | null>();
@@ -62,7 +61,7 @@ export class Recorder implements vscode.Disposable {
     this.ingester = new Ingester(store, adapters, () => [...this.folders(), ...worktrees()], () => {
       const settings = vscode.workspace.getConfiguration("chikaima");
       return {
-        human: this.human,
+        human: localHuman(),
         rules: compileRules(
           [...DEFAULT_TEST_PATTERNS, ...settings.get<string[]>("testCommandPatterns", [])],
           [...DEFAULT_BUILD_PATTERNS, ...settings.get<string[]>("buildCommandPatterns", [])],
@@ -122,7 +121,7 @@ export class Recorder implements vscode.Disposable {
     const now = Date.now();
     for (const root of await this.repositories()) for (const run of await this.linker.link(root, now)) changed.add(run);
     for (const run of await this.settleDiskChanges(now)) changed.add(run);
-    const active = this.ingester.activePrompts(now).filter(({ runId }) => !this.store.isCompared(runId));
+    const active = this.ingester.activePrompts(now).filter(({ runId }) => !this.store.isElsewhere(runId));
     await this.announce(this.store.isRecording() && active.length === 1 ? active[0]!.promptId : null);
     if (changed.size > 0 && !this.disposed) this.changes.fire(changed);
   }
@@ -184,11 +183,11 @@ export class Recorder implements vscode.Disposable {
     this.saves.set(path, Date.now());
     if (!this.dirty.delete(path) || !this.store.isRecording() || document.uri.scheme !== "file" || !this.isProjectFile(path)) return;
     const now = Date.now();
-    const run = this.store.runs().find((candidate) => now - candidate.lastAt < FOLLOW_UP_MS && !this.store.isCompared(candidate.id));
+    const run = this.store.runs().find((candidate) => now - candidate.lastAt < FOLLOW_UP_MS && !this.store.isElsewhere(candidate.id));
     const promptId = run ? this.store.latestPrompt(run.id) : null;
     if (!run || !promptId) return;
     this.append(run.id, {
-      kind: "human_edit", promptId, actor: this.human, source: "inferred", summary: path,
+      kind: "human_edit", promptId, actor: localHuman(), source: "inferred", summary: path,
       payload: { path, operation: "modify", additions: null, deletions: null },
     });
   }
@@ -247,7 +246,7 @@ export class Recorder implements vscode.Disposable {
       const ok = result.exitCode === null ? null : result.exitCode === 0;
       const word = result.timedOut ? "timed out" : ok === null ? "did not finish" : ok ? "passed" : "failed";
       this.append(runId, {
-        kind: "test_result", promptId: this.store.latestPrompt(runId), actor: this.human, source: "reported", summary: `${check.name} ${word}`,
+        kind: "test_result", promptId: this.store.latestPrompt(runId), actor: localHuman(), source: "reported", summary: `${check.name} ${word}`,
         payload: { category: check.kind, name: check.name, command: check.command, ok, exitCode: result.exitCode, durationMs: result.durationMs, output: result.output, configured: true },
       });
     }

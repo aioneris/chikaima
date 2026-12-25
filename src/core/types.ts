@@ -12,6 +12,8 @@ export type EventKind =
   | "human_edit"
   | "approval"
   | "rejection"
+  | "comment"
+  | "withdrawal"
   | "interrupted"
   | "notice"
   | "error"
