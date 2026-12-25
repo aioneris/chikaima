@@ -1,8 +1,6 @@
 // @ts-check
-/* Runs inside the timeline webview. All recorded text is set with textContent, never as HTML. */
 (() => {
-  // @ts-ignore: provided by VS Code
-  const vscode = acquireVsCodeApi();
+  const { el, vscode, diffStat, clock, labels } = ui;
   const header = /** @type {HTMLElement} */ (document.getElementById("header"));
   const timeline = /** @type {HTMLElement} */ (document.getElementById("timeline"));
 
@@ -12,6 +10,7 @@
   /** @type {Set<string>} */ const closed = new Set();
   /** @type {Map<string, any>} */ const details = new Map();
   let filter = "all";
+  /** The entry someone asked to see. @type {string | null} */ let revealed = null;
 
   const FILTERS = [
     ["all", "Everything"],
@@ -27,31 +26,12 @@
     files: "matched by the files it changed",
     time: "matched by time only",
   };
-  const LABELS = {
-    response: "Reply", tool_call: "Tool", tool_result: "Result", file_change: "File", command: "Command", test_result: "Check", commit: "Commit",
-    human_edit: "Edit", approval: "Approval", rejection: "Rejection", interrupted: "Stopped", notice: "Notice", error: "Error", gap: "Gap",
-  };
 
   const number = new Intl.NumberFormat();
   const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 
-  /** @param {string} tag @param {Record<string, any>} [props] @param {...any} children */
-  function el(tag, props = {}, ...children) {
-    const node = document.createElement(tag);
-    for (const [key, value] of Object.entries(props)) {
-      if (value === undefined || value === null || value === false) continue;
-      if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
-      else if (key === "class") node.className = value;
-      else node.setAttribute(key, value === true ? "" : String(value));
-    }
-    node.append(...children.flat().filter((child) => child !== null && child !== undefined && child !== false && child !== ""));
-    return node;
-  }
-
   /** @param {string} path */
   const shortPath = (path) => (cwd && (path.startsWith(cwd + "/") || path.startsWith(cwd + "\\")) ? path.slice(cwd.length + 1) : path);
-  /** @param {number} ts */
-  const clock = (ts) => new Date(ts).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   /** @param {number} ms */
   function duration(ms) {
     const seconds = Math.round(ms / 1000);
@@ -91,12 +71,6 @@
       if (event.source === "estimated") estimated = true;
     }
     return { count: files.size, additions, deletions, unknown, estimated };
-  }
-
-  /** @param {number | null} additions @param {number | null} deletions */
-  function diffStat(additions, deletions) {
-    if (additions === null && deletions === null) return el("span", { class: "muted" }, "size unknown");
-    return el("span", { class: "stat" }, el("span", { class: "add" }, `+${additions ?? "?"}`), " ", el("span", { class: "del" }, `−${deletions ?? "?"}`));
   }
 
   function renderHeader() {
@@ -189,7 +163,8 @@
     else if (payload.input && Object.keys(payload.input).length > 0) parts.push(block(JSON.stringify(payload.input, null, 2), "Input"));
     if (payload.output) parts.push(block(payload.output, "Output"));
     if (kind === "file_change" || kind === "human_edit") {
-      parts.push(el("p", {}, el("button", { class: "link", onclick: () => vscode.postMessage({ type: "openFile", path: facts.path }) }, "Open file")));
+      parts.push(el("p", {}, el("button", { class: "link", onclick: () => vscode.postMessage({ type: "openFile", path: facts.path }) }, "Open file"), " · ",
+        el("button", { class: "link", onclick: () => vscode.postMessage({ type: "fileHistory", path: facts.path }) }, "File history")));
       if (payload.diff) parts.push(diffBlock(payload.diff));
       else if (kind === "file_change") parts.push(el("p", { class: "muted" }, "The agent did not report this change. Chikaima saw it on disk, so it has no diff."));
       if (facts.candidates > 1) parts.push(el("p", { class: "warn" }, `${facts.candidates} runs were active, so any of them could have made this change.`));
@@ -212,13 +187,13 @@
     const isOpen = open.has(event.id);
     const path = event.facts.path;
     const who = event.actor.type === "human" ? event.actor.name : event.actor.type === "system" && event.kind === "file_change" ? "source unknown" : null;
-    return el("li", { class: `event ${event.kind}` },
+    return el("li", { class: `event ${event.kind}${revealed === event.id || (result && revealed === result.id) ? " revealed" : ""}` },
       el("button", { class: "row", "data-id": event.id, "aria-expanded": String(isOpen), onclick: () => {
         if (result && !details.has(result.id)) vscode.postMessage({ type: "detail", id: result.id, of: "event" });
         toggle(event.id, "event");
       } },
         el("time", {}, clock(event.ts)),
-        el("span", { class: "kind" }, event.kind === "test_result" && event.facts.category === "build" ? "Build" : /** @type {Record<string, string>} */ (LABELS)[event.kind] ?? event.kind),
+        el("span", { class: "kind" }, event.kind === "test_result" && event.facts.category === "build" ? "Build" : labels[event.kind] ?? event.kind),
         el("span", { class: "summary" }, path ? shortPath(path) : cwd ? event.summary.replaceAll(`${cwd}/`, "") : event.summary),
         el("span", { class: "status" }, status(result ?? event), who && el("span", { class: "muted" }, who)),
         el("span", { class: "source" }, event.kind === "commit" ? event.facts.linkSource : event.source)),
@@ -329,12 +304,40 @@
     if (focused) /** @type {HTMLElement | null} */ (document.querySelector(`[data-id="${CSS.escape(focused)}"]`))?.focus({ preventScroll: true });
   }
 
+  /** Opens whatever contains an entry, then scrolls to it. @param {string} id */
+  function reveal(id) {
+    if (!view) return;
+    filter = "all";
+    const events = new Map(view.events.map((/** @type {any} */ event) => [event.id, event]));
+    const prompts = new Map(view.prompts.map((/** @type {any} */ prompt) => [prompt.id, prompt]));
+    let target = events.get(id);
+    // A result is drawn in the row of its call, and a call that ran a command is drawn as that command.
+    if (target?.kind === "tool_result" && events.has(target.parentId)) target = events.get(target.parentId);
+    if (target?.kind === "tool_call") target = view.events.find((/** @type {any} */ event) => event.parentId === target.id && event.kind === "command") ?? target;
+    revealed = target?.id ?? id;
+    for (let prompt = prompts.get(target ? target.promptId : id); prompt; prompt = prompts.get(prompt.parentId)) {
+      open.add(prompt.id);
+      closed.delete(prompt.id);
+    }
+    if (target) {
+      open.add(target.id);
+      const wanted = [target, ...view.events.filter((/** @type {any} */ event) => event.parentId === target.id && event.kind === "tool_result")];
+      for (const event of wanted) if (!details.has(event.id)) vscode.postMessage({ type: "detail", id: event.id, of: "event" });
+    }
+    render();
+    const node = /** @type {HTMLElement | null} */ (document.querySelector(`[data-id="${CSS.escape(/** @type {string} */ (revealed))}"]`));
+    node?.scrollIntoView({ block: target ? "center" : "start" });
+    node?.focus({ preventScroll: true });
+  }
+
   window.addEventListener("message", ({ data }) => {
     if (data.type === "run") {
       view = data.view;
       cwd = data.cwd;
     } else if (data.type === "detail") {
       details.set(data.id, data.payload);
+    } else if (data.type === "reveal") {
+      return reveal(data.id);
     }
     render();
   });
